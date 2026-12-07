@@ -138,14 +138,24 @@ def _read_bones(stream, name_table, bone_count):
 
 
 def _read_weights(stream, vertices, count):
-    """Per-vertex weight records {u32 count, 4 x (i32 bone, f32 weight)} = 36 bytes."""
+    """Per-vertex weight records {u32 count, 4 x (i32 bone, f32 weight)} = 36 bytes.
+
+    Read one 36-byte slice per record and stop when the data ends. Some
+    archives declare weight records and store none (frostfellelfhat's
+    generic_robe_red_iksar_male.mds says 356 and ends after its faces): the
+    old per-field unpack raised "requires a buffer of 4 bytes" and the whole
+    .mds - and with it the archive's only model - was dropped. Stopping leaves
+    the piece bound to bone 0, i.e. a static mesh, which is what it is.
+    """
     for vi in range(min(count, len(vertices))):
+        raw = stream.read(36)
+        if len(raw) < 36:
+            break
         vtx = vertices[vi]
-        n = struct.unpack('<i', stream.read(4))[0]
+        n = struct.unpack_from('<i', raw, 0)[0]
         n = min(4, max(0, n))
         for j in range(4):
-            bi = struct.unpack('<i', stream.read(4))[0]
-            bw = struct.unpack('<f', stream.read(4))[0]
+            bi, bw = struct.unpack_from('<if', raw, 4 + 8 * j)
             if j < n:
                 vtx.bone_indices[j] = bi
                 vtx.bone_weights[j] = bw

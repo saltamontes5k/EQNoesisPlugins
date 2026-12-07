@@ -5,6 +5,18 @@ import rapi
 from eqlib.eq_pfs import PfsArchive
 from eqlib.eq_const import *
 
+# Diagnostic log for real-host failures (Noesis swallows print output).
+_DEBUG_LOG = r'C:\Users\pyrolisk\AppData\Local\Temp\opencode\noeseq_debug.log'
+
+
+def _dbg(message):
+    try:
+        handle = open(_DEBUG_LOG, 'a')
+        handle.write(str(message) + '\n')
+        handle.close()
+    except Exception:
+        pass
+
 
 def registerNoesisTypes():
     handle = noesis.register("EverQuest S3D/EQG", ".s3d")
@@ -51,7 +63,7 @@ def _detect_content_type(archive):
     has_obj_name = any('_obj' in fn for fn in file_names)
     has_mod = any(fn.endswith('.mod') for fn in file_names)
     has_mds = any(fn.endswith('.mds') for fn in file_names)
-    has_ani = any(fn.endswith('.ani') for fn in file_names)
+    has_ani = any(fn.endswith(('.ani', '.anl')) for fn in file_names)
     has_wld = any(fn.endswith('.wld') for fn in file_names)
     has_pts = any(fn.endswith('.pts') for fn in file_names)
     has_prt = any(fn.endswith('.prt') for fn in file_names)
@@ -100,6 +112,7 @@ def _detect_content_type(archive):
 
 def eqLoadModel(data, mdlList):
     print("[EQ] LoadModel called, data size=%d" % len(data))
+    _dbg("[EQ] load start size=%d" % len(data))
 
     try:
         archive = PfsArchive.from_bytes(data)
@@ -107,34 +120,61 @@ def eqLoadModel(data, mdlList):
     except Exception as e:
         print("[EQ] Archive parse failed: %s" % str(e))
         import traceback
+        _dbg("[EQ] archive parse failed: %s\n%s" % (str(e), traceback.format_exc()))
         traceback.print_exc()
         return 0
 
     content_type = _detect_content_type(archive)
     type_names = {0:"ZONE", 1:"CHARACTER", 2:"EQUIPMENT"}
     print("[EQ] Content type: %s" % type_names.get(content_type, "?"))
+    _dbg("[EQ] content type=%d" % content_type)
 
+    result = 0
     try:
         if content_type == _CONTENT_ZONE:
             print("[EQ] Calling zone loader...")
             from eqlib.eq_zone import load_zone
-            r = load_zone(archive, mdlList)
-            print("[EQ] Zone result=%d, models=%d" % (r, len(mdlList)))
-            return r
+            result = load_zone(archive, mdlList)
+            print("[EQ] Zone result=%d, models=%d" % (result, len(mdlList)))
         elif content_type == _CONTENT_CHARACTER:
             print("[EQ] Calling character loader...")
             from eqlib.eq_character import load_character
-            r = load_character(archive, mdlList)
-            print("[EQ] Character result=%d, models=%d" % (r, len(mdlList)))
-            return r
+            result = load_character(archive, mdlList)
+            print("[EQ] Character result=%d, models=%d" % (result, len(mdlList)))
         else:
             print("[EQ] Calling equipment loader...")
             from eqlib.eq_equipment import load_equipment
-            r = load_equipment(archive, mdlList)
-            print("[EQ] Equipment result=%d, models=%d" % (r, len(mdlList)))
-            return r
+            result = load_equipment(archive, mdlList)
+            print("[EQ] Equipment result=%d, models=%d" % (result, len(mdlList)))
     except Exception as e:
         print("[EQ] Load failed: %s" % str(e))
         import traceback
+        _dbg("[EQ] load failed: %s\n%s" % (str(e), traceback.format_exc()))
         traceback.print_exc()
         return 0
+    _dbg("[EQ] loader returned %d, models=%d" % (result, len(mdlList)))
+
+    # Diagnostic only: the checks come from Everquest_Model_Viewer's preflight()
+    # and never affect what was loaded. Keep the log bounded on big archives.
+    if result:
+        try:
+            from eqlib.eq_preflight import run_preflight
+            arc_path = ''
+            try:
+                arc_path = rapi.getLastCheckedName()
+            except Exception:
+                pass
+            findings = run_preflight(archive, mdlList, content_type, arc_path)
+            problems = [f for f in findings if f[0] in ('bad', 'warn')]
+            print("[EQ Preflight] %d error(s), %d warning(s)"
+                  % (sum(1 for f in findings if f[0] == 'bad'),
+                     sum(1 for f in findings if f[0] == 'warn')))
+            for severity, message in problems[:20]:
+                print("[EQ Preflight] %s: %s" % (severity.upper(), message))
+            if len(problems) > 20:
+                print("[EQ Preflight] ... and %d more" % (len(problems) - 20))
+        except Exception as e:
+            print("[EQ Preflight] checks failed: %s" % str(e))
+            _dbg("[EQ] preflight failed: %s" % str(e))
+    _dbg("[EQ] done result=%d models=%d" % (result, len(mdlList)))
+    return result

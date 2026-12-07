@@ -1,3 +1,4 @@
+import re
 import struct
 
 
@@ -43,16 +44,27 @@ def _decode_bmp(data, masked=False):
 
     if bpp == 8:
         pal_off = 14 + hdr_size
-        # 256-entry RGBA table; index 0 becomes transparent when masked.
+        # The palette is not always 256 entries: biClrUsed (or the gap between
+        # the header and the pixels) says how many there really are, and
+        # entries past the table would otherwise be read out of the pixel
+        # array and paint noise. 1,143 of the client's 6,739 8-bit pages
+        # declare fewer than 256 entries (4 gequip pages use index 255 and
+        # came out white where the client draws black).
+        clr_used = struct.unpack_from('<I', data, 46)[0] if len(data) >= 50 else 0
+        pal_count = clr_used or max(1, (data_offset - pal_off) // 4)
+        pal_count = max(1, min(256, pal_count))
         pal = bytearray(256 * 4)
         for i in range(256):
+            pal[i * 4 + 3] = 255  # past the table: opaque black, not noise
+        for i in range(pal_count):
             q = pal_off + i * 4
             if q + 3 > len(data):
                 break
             pal[i * 4 + 0] = data[q + 2]
             pal[i * 4 + 1] = data[q + 1]
             pal[i * 4 + 2] = data[q]
-            pal[i * 4 + 3] = 0 if (masked and i == 0) else 255
+        if masked:
+            pal[3] = 0  # index 0 is the cut-out colour
         pal_rows = [bytes(pal[i * 4:(i + 1) * 4]) for i in range(256)]
         for y in range(h):
             row = data_offset + y * stride
@@ -245,7 +257,7 @@ def _make_texture(name, w, h, rgba):
     return NoeTexture(name, w, h, rgba, noesis.NOESISTEX_RGBA32)
 
 
-def load_texture_from_archive(archive, texture_name, masked=False):
+def _load_texture_uncached(archive, texture_name, masked=False):
     """Load a texture by name, trying common extension variants.
 
     BMP rows are kept in file order (matching how the client maps WLD UVs),
@@ -298,6 +310,27 @@ def load_texture_from_archive(archive, texture_name, masked=False):
         return None
 
 
+# An equipment archive can name the same normal/armor page in hundreds of
+# materials. Uncompressed DDS pages need a per-pixel Python decode, so decoding
+# them once each keeps loads from taking minutes.
+_texture_cache = {}
+
+
+def load_texture_from_archive(archive, texture_name, masked=False):
+    from inc_noesis import NoeTexture
+    key = (id(archive), (texture_name or '').lower(), bool(masked))
+    hit = _texture_cache.get(key)
+    if hit is not None:
+        return NoeTexture(hit.name, hit.width, hit.height,
+                          hit.pixelData, hit.pixelType)
+    tex = _load_texture_uncached(archive, texture_name, masked)
+    if tex is not None:
+        if len(_texture_cache) > 512:
+            _texture_cache.clear()
+        _texture_cache[key] = tex
+    return tex
+
+
 def load_layered_texture(archive, base_name, layer_name):
     """Composite an overlay page over a base texture by alpha.
 
@@ -343,3 +376,177 @@ def load_layered_texture(archive, base_name, layer_name):
         return _make_texture('%s+%s' % (base_name, layer_name), bw, bh, bytes(out))
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Animated textures. Noesis plays a multi-frame texture when several NoeTexture
+# objects share one name and carry setFrameInfo(index, delay_ms) (see the
+# shipped fmt_psx_cdxa.py). Every frame is given the material's texture name so
+# the existing material -> texture reference stays unchanged.
+def _make_animation(textures, canonical_name, delay_ms):
+    if len(textures) < 2 or delay_ms <= 0:
+        return []
+    frames = []
+    for i, tex in enumerate(textures):
+        tex.name = canonical_name
+        if hasattr(tex, 'setFrameInfo'):
+            tex.setFrameInfo(i, float(delay_ms))
+        frames.append(tex)
+    return frames
+
+
+def load_animated_wld_frames(archive, frames, delay_ms, canonical_name, masked=False):
+    """Load all pages of a WLD 0x04 bitmap set as one animated texture.
+
+    Each entry is (page, overlay) from WldMaterialDef.texture_frames. The
+    delay is the bitmap set's u32 sleep field. Source: Everquest_Model_Viewer
+    wldMaterial / animationFor.
+    """
+    if not frames or delay_ms <= 0:
+        return []
+    loaded = []
+    for page, overlay in frames:
+        if not page:
+            continue
+        tex = None
+        if overlay:
+            tex = load_layered_texture(archive, page, overlay)
+        if tex is None:
+            tex = load_texture_from_archive(archive, page, masked=masked)
+        if tex is not None:
+            loaded.append(tex)
+    return _make_animation(loaded, canonical_name, delay_ms)
+
+
+def load_animated_eqg_texture(archive, texture_name, canonical_name=None, masked=False):
+    """Load an EQG animated texture from its <name>.txt sidecar.
+
+    The sidecar holds a frame count, a delay in milliseconds and then the
+    frame file names (the first is the texture itself). Source:
+    Everquest_Model_Viewer animationFor.
+    """
+    if not archive or not texture_name:
+        return []
+    base = texture_name[:-4] if texture_name.lower().endswith('.dds') else texture_name
+    low = base.lower()
+    candidates = [low + '.txt']
+    if low.endswith('_c'):
+        candidates.append(low[:-2] + '.txt')
+    data = None
+    for cand in candidates:
+        data = archive.get_file(cand)
+        if data is not None:
+            break
+    if not data:
+        return []
+    try:
+        text = data.decode('latin-1', errors='replace').replace('\r', '\n')
+        lines = [line.strip() for line in text.split('\n') if line.strip()]
+        count = int(lines[0])
+        delay = int(lines[1])
+        names = lines[2:2 + count]
+    except (IndexError, ValueError, AttributeError):
+        return []
+    loaded = []
+    for name in names:
+        if not name.lower().endswith('.dds'):
+            name += '.dds'
+        tex = load_texture_from_archive(archive, name, masked=masked)
+        if tex is not None:
+            loaded.append(tex)
+    return _make_animation(loaded, canonical_name or texture_name, delay)
+
+
+# ---------------------------------------------------------------------------
+# EQG shader features. Everquest_Model_Viewer's patchMaterial/makeMaterial: the
+# letters after "CB" in the shader name are S specular, G glow, E environment.
+# It has no FXO bytecode reader - the name plus these material properties is
+# all the information there is. The env strength/glow math here is an
+# approximation: Noesis has no hook for EQ's exact pre-lighting env add or the
+# glow mask, but it can use the same normal/env textures and specular exponent.
+def material_prop(properties, name, prop_type=None):
+    for prop in properties or []:
+        if len(prop) < 3:
+            continue
+        if prop[0].lower() != name.lower():
+            continue
+        if prop_type is not None:
+            types = prop_type if isinstance(prop_type, (tuple, list)) else (prop_type,)
+            if prop[1] not in types:
+                continue
+        return prop[2]
+    return ''
+
+
+def apply_shader_features(noe_mat, shader, properties, archive, tex_list=None):
+    """Set Noesis material flags/textures from an EQG shader name + props."""
+    from inc_noesis import NoeVec4
+    s = (shader or '').lower()
+    match = re.search(r'(?:max|skinmesh)cb([a-z]*)\d', s)
+    feat = match.group(1) if match else ''
+    has_spec = 's' in feat
+    has_env = 'e' in feat
+    try:
+        import noesis
+        blend = getattr(noesis, 'NMATFLAG_BASICBLEND', 0)
+        if s.startswith('chroma'):
+            noe_mat.setAlphaTest(0.5)
+        elif s.startswith('alpha'):
+            noe_mat.setFlags(getattr(noe_mat, 'flags', 0) | blend)
+            clr = getattr(noe_mat, 'diffuseColor', None)
+            if clr is not None and clr[3] >= 1.0:
+                noe_mat.setDiffuseColor(NoeVec4([clr[0], clr[1], clr[2], 0.5]))
+        elif s.startswith('addalpha'):
+            try:
+                noe_mat.setFlags(getattr(noe_mat, 'flags', 0) | blend, 1)
+            except TypeError:
+                noe_mat.setFlags(getattr(noe_mat, 'flags', 0) | blend)
+            noe_mat.setDiffuseColor(NoeVec4([1.0, 1.0, 1.0, 1.0]))
+    except Exception:
+        pass
+
+    try:
+        shininess = float(material_prop(properties, 'e_fShininess0', (0,)) or 10.0)
+    except (TypeError, ValueError):
+        shininess = 10.0
+    try:
+        if has_spec:
+            noe_mat.setSpecularColor(NoeVec4([1.0, 1.0, 1.0,
+                                              max(1.0, min(128.0, shininess))]))
+        else:
+            noe_mat.setSpecularColor(NoeVec4([0.0, 0.0, 0.0, 1.0]))
+    except Exception:
+        pass
+
+    if archive:
+        nrm_name = material_prop(properties, 'e_TextureNormal0', (2,))
+        if nrm_name:
+            tex = load_texture_from_archive(archive, nrm_name)
+            if tex is not None:
+                if tex_list is not None:
+                    tex_list.append(tex)
+                try:
+                    noe_mat.setNormalTexture(tex.name)
+                except AttributeError:
+                    pass
+        if has_env:
+            env_name = material_prop(properties, 'e_TextureEnvironment0', (2,))
+            if env_name:
+                tex = load_texture_from_archive(archive, env_name)
+                if tex is not None:
+                    if tex_list is not None:
+                        tex_list.append(tex)
+                    try:
+                        noe_mat.setEnvTexture(tex.name)
+                    except AttributeError:
+                        pass
+                    try:
+                        strength = float(material_prop(
+                            properties, 'e_fEnvMapStrength0', (0,)) or 1.0)
+                    except (TypeError, ValueError):
+                        strength = 1.0
+                    try:
+                        noe_mat.setEnvColor(NoeVec4([1.0, 1.0, 1.0,
+                                                      max(0.0, min(1.0, strength * 0.25))]))
+                    except AttributeError:
+                        pass

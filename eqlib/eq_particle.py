@@ -6,7 +6,8 @@ from inc_noesis import *
 import noesis
 
 
-def build_particle_placeholder_geometry(particle, position=(0.0, 0.0, 0.0)):
+def build_particle_placeholder_geometry(particle, position=(0.0, 0.0, 0.0),
+                                        material_name='particle_mat'):
     spawn_type = particle.spawn_type if hasattr(particle, 'spawn_type') else 0
     grav = particle.gravity if hasattr(particle, 'gravity') else 0.0
     radius = particle.spawn_radius if hasattr(particle, 'spawn_radius') else 0.5
@@ -62,7 +63,7 @@ def build_particle_placeholder_geometry(particle, position=(0.0, 0.0, 0.0)):
     if not tri_list:
         tri_list = [0, 0, 0]
 
-    mesh = NoeMesh(tri_list, pos_list, 'particle_emitter', 'particle_mat')
+    mesh = NoeMesh(tri_list, pos_list, 'particle_emitter', material_name)
     return mesh
 
 
@@ -132,6 +133,72 @@ def _printable(data, at):
     if at + 1 >= len(data):
         return False
     return (0x21 <= data[at] < 0x7F) and (0x20 <= data[at + 1] < 0x7F)
+
+
+def parse_edd(data):
+    """actoremittersnew.edd: 'EDD', version, then 416-byte emitter records.
+
+    Each record is name[64], sprite[32], then 80 four-byte fields. Field
+    numbers follow EQEmuParticleEditor's data.h; tint1/tint2, total_scale and
+    bone attachment are confirmed by Everquest_Model_Viewer's in-game tests.
+    """
+    records = []
+    if not data or data[:3] != b'EDD' or len(data) < 8:
+        return records
+    for offset in range(8, len(data) - 415, 416):
+        rec = data[offset:offset + 416]
+        name = rec[:64].split(b'\x00', 1)[0].decode('latin-1', errors='replace')
+        sprite = rec[64:96].split(b'\x00', 1)[0].decode('latin-1', errors='replace')
+        fields_u = struct.unpack_from('<80I', rec, 96)
+        fields_f = struct.unpack_from('<80f', rec, 96)
+        records.append({'name': name, 'sprite': sprite,
+                        'u': fields_u, 'f': fields_f, 'index': len(records)})
+    return records
+
+
+def edd_value(emitter, number, as_float=True):
+    if emitter is None or not (1 <= number <= 80):
+        return 0.0
+    return emitter['f'][number - 1] if as_float else emitter['u'][number - 1]
+
+
+def edd_color(emitter):
+    """Confirmed tint1 (#30-32) -> tint2 (#33-35), as 0..255 triples."""
+    if emitter is None:
+        return (255, 255, 255)
+    return tuple(max(0, min(255, int(edd_value(emitter, n, False))))
+                 for n in (30, 31, 32))
+
+
+def edd_size(emitter):
+    """total_scale (#8) x particle_scale (#15) or image_stretch (#28)."""
+    if emitter is None:
+        return 0.2
+    scale = edd_value(emitter, 8)
+    ps = edd_value(emitter, 15) or edd_value(emitter, 16) or edd_value(emitter, 28)
+    return max(0.02, min(0.6, (scale if scale > 0 else 1.0) * ps))
+
+
+def edd_additive(emitter):
+    return emitter is not None and \
+        edd_value(emitter, 70, False) == 1 and edd_value(emitter, 71, False) == 2
+
+
+def load_edd_from_client():
+    """Read actoremittersnew.edd from the opened client's Resources folder."""
+    try:
+        import rapi
+        import os
+        src = rapi.getLastCheckedName()
+        folder = os.path.dirname(src)
+        for path in (os.path.join(folder, 'actoremittersnew.edd'),
+                     os.path.join(folder, 'Resources', 'actoremittersnew.edd')):
+            data = rapi.loadIntoByteArray(path)
+            if data:
+                return parse_edd(bytes(data))
+    except Exception:
+        pass
+    return []
 
 
 def parse_eff(data):

@@ -420,6 +420,10 @@ class WldMaterialDef(WldFragment):
         self.texture_name = ''
         self.texture_names = []
         self.layer_name = ''
+        # All frames of the material's 0x04 bitmap set, as (page, overlay)
+        # pairs. A single frame (or no delay) is the ordinary static case.
+        self.texture_frames = []
+        self.animation_delay = 0
 
     def read(self, r, is_new_world):
         self.name_ref = r.read('<i')
@@ -652,6 +656,7 @@ class WldFile(object):
 
     def _parse(self, data):
         r = BinReader(data)
+        self.raw_header = data[:28]
 
         identifier = r.read('<i')
         if identifier != WLD_FILE_IDENTIFIER:
@@ -672,6 +677,7 @@ class WldFile(object):
         _unknown2 = r.read('<i')
 
         string_hash_bytes = r.read_raw(string_hash_size)
+        self.string_hash_raw = string_hash_bytes
         decoded_hash = self._decode_string(string_hash_bytes)
         self.string_hash = self._parse_string_hash(decoded_hash)
 
@@ -696,12 +702,11 @@ class WldFile(object):
                     frag.read(fr, self.is_new_world)
                 except Exception:
                     pass
-                if isinstance(frag, WldActorDef):
-                    frag.raw_data = frag_data
-            else:
-                frag.raw_data = frag_data
+            # Keep every fragment body so a no-change write is byte-exact.
+            frag.raw_data = frag_data
 
             self.fragments.append(frag)
+        self.trailer = data[r.pos():]
 
     def _parse_string_hash(self, decoded_hash):
         result = {}
@@ -712,6 +717,24 @@ class WldFile(object):
             result[index] = s
             index += len(part) + 1
         return result
+
+    def write(self, changes=None):
+        """Rebuild the WLD. changes maps fragment index -> replacement body.
+
+        Fragments are kept byte-for-byte unless replaced, so a no-change write
+        is identical to the source WLD.
+        """
+        changes = changes or {}
+        out = bytearray(getattr(self, 'raw_header', b''))
+        out.extend(getattr(self, 'string_hash_raw', b''))
+        for frag in self.fragments:
+            body = changes.get(frag.frag_index, None)
+            if body is None:
+                body = getattr(frag, 'raw_data', b'')
+            out.extend(struct.pack('<Ii', len(body), frag.frag_code))
+            out.extend(body)
+        out.extend(getattr(self, 'trailer', b''))
+        return bytes(out)
 
     def get_fragments_of_type(self, frag_code):
         return [f for f in self.fragments if f.frag_code == frag_code]
@@ -756,6 +779,24 @@ class WldFile(object):
                                 if extra.lower().endswith('_layer'):
                                     mat.layer_name = extra[:-len('_layer')]
                                     break
+                        # Everquest_Model_Viewer wldMaterial/animationFor: a
+                        # bitmap set can hold several 0x03 pages, cycled by
+                        # its u32 delay (sleep) in milliseconds. Keep every
+                        # page, with its own optional _layer overlay.
+                        mat.texture_frames = []
+                        for frame_ref in ss_def.bitmap_refs:
+                            bm = bm_infos.get(frame_ref)
+                            if bm is None or not bm.texture_names:
+                                continue
+                            names = list(bm.texture_names)
+                            page = names[0]
+                            overlay = ''
+                            for extra in names[1:]:
+                                if extra.lower().endswith('_layer'):
+                                    overlay = extra[:-len('_layer')]
+                                    break
+                            mat.texture_frames.append((page, overlay))
+                        mat.animation_delay = ss_def.sleep
             textures[mat.frag_index + 1] = mat.texture_name
         return textures
 

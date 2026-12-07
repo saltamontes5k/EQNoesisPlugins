@@ -5,6 +5,7 @@ model per actor (0x14 -> 0x2D mesh instances / 0x11 skeleton instances),
 else all meshes as one. Skeleton rest poses come from each bone's first
 track frame, including the i16 bone scale in the last track field.
 """
+import math
 import re
 import struct
 
@@ -25,7 +26,8 @@ from eqlib.eq_mat43 import (
     wld_nonzone_pos, wld_nonzone_nrm, wld_nonzone_trans, wld_nonzone_quat,
 )
 from eqlib.eq_ani import decompress_track_transform
-from eqlib.eq_material import load_texture_from_archive, load_layered_texture
+from eqlib.eq_material import (load_texture_from_archive, load_layered_texture,
+                               load_animated_wld_frames)
 
 
 # ---------------------------------------------------------------- meshes
@@ -51,6 +53,7 @@ class WldMaterialBank(object):
         self.archive = archive
         wld.resolve_material_textures()
         self._palette_cache = {}
+        self._anim_cache = {}
         self.tex_list = []
         self.mat_list = []
         self._mat_index = {}
@@ -74,6 +77,11 @@ class WldMaterialBank(object):
                 return 'dds'
             if data[:2] == b'BM':
                 return 'bmp'
+            # TGA has no magic. _decode_tga flips its rows to top-down, so it
+            # needs the DDS V rule, not the BMP one: sky.s3d's 12 .tga pages
+            # were double-flipped (the sky came out upside down).
+            if cand.lower().endswith('.tga'):
+                return 'dds'
             return 'bmp'
         return 'bmp'
 
@@ -81,6 +89,19 @@ class WldMaterialBank(object):
         if mat_idx is None:
             return 'bmp'
         return self.mat_vmode.get(mat_idx, 'bmp')
+
+    def particle_material(self, tint, additive=False):
+        """A named marker material for a WLD 0x34 particle cloud."""
+        r, g, b = tint[0], tint[1], tint[2]
+        name = 'particle_mat_%d%d%d_%d' % (r, g, b, 1 if additive else 0)
+        for mat in self.mat_list:
+            if mat.name == name:
+                return name
+        mat = NoeMaterial(name, '')
+        mat.setDiffuseColor(NoeVec4([r / 255.0, g / 255.0, b / 255.0, 1.0]))
+        mat.setFlags(getattr(noesis, 'NMATFLAG_BASICBLEND', 0))
+        self.mat_list.append(mat)
+        return name
 
     def material_indices_for_palette(self, palette_ref):
         """Global material indices for one palette (None where unresolved)."""
@@ -115,19 +136,41 @@ class WldMaterialBank(object):
         tex = None
         tex_label = ''
         if kind != 'invisible' and mat.texture_name:
-            tex = load_texture_from_archive(self.archive, mat.texture_name,
-                                            masked=(kind == 'cutout'))
-            if tex is None and mat.layer_name:
-                layered = load_layered_texture(self.archive, mat.texture_name, mat.layer_name)
-                if layered is not None:
-                    tex = layered
-            if tex is not None:
-                self.tex_list.append(tex)
-                tex_label = tex.name
+            # A bitmap set with several pages and a delay animates: emit one
+            # named frame texture per page so Noesis cycles them. The
+            # material still points at the first page's name.
+            frames = getattr(mat, 'texture_frames', [])
+            delay = getattr(mat, 'animation_delay', 0)
+            if len(frames) > 1 and delay > 0:
+                key = (mat.texture_name, delay, tuple(frames))
+                if key in self._anim_cache:
+                    tex_label = mat.texture_name
+                else:
+                    anim = load_animated_wld_frames(self.archive, frames, delay,
+                                                    mat.texture_name,
+                                                    masked=(kind == 'cutout'))
+                    if anim:
+                        self._anim_cache[key] = anim
+                        self.tex_list.extend(anim)
+                        tex_label = mat.texture_name
+            if not tex_label:
+                tex = load_texture_from_archive(self.archive, mat.texture_name,
+                                                masked=(kind == 'cutout'))
+                if tex is None and mat.layer_name:
+                    layered = load_layered_texture(self.archive, mat.texture_name, mat.layer_name)
+                    if layered is not None:
+                        tex = layered
+                if tex is not None:
+                    self.tex_list.append(tex)
+                    tex_label = tex.name
 
         base_name = mat.name or 'mat_%d' % mat.frag_index
         noe_mat = NoeMaterial(base_name, tex_label)
         r, g, b, a = mat.rgb_pen
+        # A zero pen is EQ's "no tint": acrylia ships (0,0,0,0) on all 33
+        # materials, so passing it through painted the whole zone black.
+        if r == 0 and g == 0 and b == 0:
+            r = g = b = 255
         alpha = a / 255.0
         if kind == 'translucent':
             # 0x05/0x0A/0x0B are EQ's see-through methods (50/25/75%). Drawn
@@ -280,19 +323,29 @@ def _build_part_meshes(mesh_frag, bone_of, world_mats, bank, axis,
             nv = nrms[vi] if vi < len(nrms) else (0.0, 0.0, 1.0)
             if b >= 0 and b < len(world_mats):
                 m = world_mats[b]
-                x = v[0] * m[0] + v[1] * m[1] + v[2] * m[2] + m[3]
-                y = v[0] * m[4] + v[1] * m[5] + v[2] * m[6] + m[7]
-                z = v[0] * m[8] + v[1] * m[9] + v[2] * m[10] + m[11]
-                nx = nv[0] * m[0] + nv[1] * m[1] + nv[2] * m[2]
-                ny = nv[0] * m[4] + nv[1] * m[5] + nv[2] * m[6]
-                nz = nv[0] * m[8] + nv[1] * m[9] + nv[2] * m[10]
+                # The axis map is a frame rotation D applied on BOTH sides of
+                # the bone matrix (D*W*D^-1), so the bone-space vertex has to
+                # carry D^-1 (= D) to end up at D*W*v. Mapping the posed result
+                # instead doubled D and left every skinned .s3d character
+                # twisted: grimling limbs stretched, teeth floated outside the
+                # head (acrylia_chr2: 1.1 units median error against the
+                # reference, 2.6 max; 0.000 after this change).
+                sv = map_pos(v)
+                sn = map_nrm(nv)
+                x = sv[0] * m[0] + sv[1] * m[1] + sv[2] * m[2] + m[3]
+                y = sv[0] * m[4] + sv[1] * m[5] + sv[2] * m[6] + m[7]
+                z = sv[0] * m[8] + sv[1] * m[9] + sv[2] * m[10] + m[11]
+                nx = sn[0] * m[0] + sn[1] * m[1] + sn[2] * m[2]
+                ny = sn[0] * m[4] + sn[1] * m[5] + sn[2] * m[6]
+                nz = sn[0] * m[8] + sn[1] * m[9] + sn[2] * m[10]
                 ln = (nx * nx + ny * ny + nz * nz) ** 0.5
                 if ln > 1e-9:
                     nx, ny, nz = nx / ln, ny / ln, nz / ln
-                v = (x, y, z)
-                nv = (nx, ny, nz)
-            pos_list.append(NoeVec3(map_pos(v)))
-            nrm_list.append(NoeVec3(map_nrm(nv)))
+                pos_list.append(NoeVec3((x, y, z)))
+                nrm_list.append(NoeVec3((nx, ny, nz)))
+            else:
+                pos_list.append(NoeVec3(map_pos(v)))
+                nrm_list.append(NoeVec3(map_nrm(nv)))
     else:
         pos_list = [NoeVec3(map_pos(v)) for v in verts]
         nrm_list = [NoeVec3(map_nrm(nrms[vi] if vi < len(nrms) else (0.0, 0.0, 1.0)))
@@ -368,13 +421,15 @@ def _build_part_meshes(mesh_frag, bone_of, world_mats, bank, axis,
     return out
 
 
-def _cloud_placeholder(wld, cloud_frag, bone_world, axis):
+def _cloud_placeholder(wld, cloud_frag, bone_world, axis, bank=None):
     """Small marker mesh for a 0x34 particle cloud hung on a bone."""
     try:
         from eqlib.eq_particle import build_particle_placeholder_geometry
         _, _, map_trans, _ = _axis_mappers(axis)
         pos = map_trans(mat43_get_translation(bone_world))
-        mesh = build_particle_placeholder_geometry(cloud_frag, pos)
+        mat_name = bank.particle_material(cloud_frag.tint) if bank is not None \
+            else 'particle_mat'
+        mesh = build_particle_placeholder_geometry(cloud_frag, pos, mat_name)
         return mesh
     except Exception:
         return None
@@ -486,7 +541,7 @@ def build_actor_models(wld, archive, axis='nonzone', with_anims=False):
                     else:
                         cloud = wld.get_fragment_by_ref(dag['mesh_ref']) if dag['mesh_ref'] > 0 else None
                         if isinstance(cloud, WldParticleCloudDef) and sk_world is not None:
-                            pm = _cloud_placeholder(wld, cloud, sk_world[dag_i], axis)
+                            pm = _cloud_placeholder(wld, cloud, sk_world[dag_i], axis, bank)
                             if pm is not None:
                                 all_meshes.append(pm)
                 if frag.flags & 0x200:
@@ -532,7 +587,9 @@ def build_actor_models(wld, archive, axis='nonzone', with_anims=False):
         if bones:
             tpose = build_bind_pose_anim(bones)
             if tpose is not None:
-                anims.append(tpose)
+                # First, so the model opens in its bind pose instead of
+                # mid-clip: Noesis starts on the first animation by default.
+                anims.insert(0, tpose)
 
         mdl = NoeModel(all_meshes, bones, anims, NoeModelMaterials(tex_subset, mats_subset))
         try:
@@ -574,9 +631,43 @@ def build_all_meshes_model(wld, archive, axis='zone', label=None):
 # ---------------------------------------------------------------- anims
 _TRACK_RE = re.compile(r'^[A-Z]\d\d')
 
+# Luclin-era races whose own archive carries only rest tracks: the client
+# borrows another race's animation set. Source: Everquest_Model_Viewer BORROW.
+BORROW = {
+    'DAM': 'ELM', 'DAF': 'ELF', 'HIM': 'ELM', 'HIF': 'ELF',
+    'HAM': 'HUM', 'HAF': 'HUF', 'ERM': 'HUM', 'ERF': 'HUF',
+    'FRF': 'FRM',
+}
+
+
+def _wld_rest_map(wld):
+    """Bone name -> (rest local translation, rest scale) for one WLD."""
+    if wld is None:
+        return {}
+    cached = getattr(wld, '_eq_rest_map', None)
+    if cached is not None:
+        return cached
+    out = {}
+    try:
+        for skel in wld.get_fragments_of_type(FRAG_HIERARCHICAL_SPRITE_DEF):
+            bones, names, _, _ = compute_skeleton(wld, skel, 'nonzone')
+            rest = rest_local_matrices(bones)
+            for i, name in enumerate(names):
+                _, tr, sc = mat43_decompose(rest[i])
+                key = name.upper()
+                out[key] = (tr, sc[0])
+                if key.endswith('_DAG'):
+                    out[key[:-len('_DAG')]] = (tr, sc[0])
+            break
+    except Exception:
+        pass
+    wld._eq_rest_map = out
+    return out
+
 
 def build_wld_anims(wld, bones, axis='nonzone'):
-    return build_wld_anims_multi([wld], bones, axis)
+    return build_wld_anims_multi([wld], bones, axis,
+                                 target_race=getattr(wld, '_eq_source_race', ''))
 
 
 def _sample_index(times, t):
@@ -647,7 +738,7 @@ def _resample_s(times, vals, frame_times):
     return out
 
 
-def build_wld_anims_multi(wlds, bones, axis='nonzone'):
+def build_wld_anims_multi(wlds, bones, axis='nonzone', target_race=''):
     """Noesis keyframed animations from 0x12/0x13 track fragments across one
     or more WLDs (a body archive's rest poses plus companion animation
     archives such as <race>_chr2.s3d and global3_chr.s3d).
@@ -655,6 +746,10 @@ def build_wld_anims_multi(wlds, bones, axis='nonzone'):
     Track names look like P01HUMR_POINT_TRACK: the first three characters are
     the animation key, the rest the race-prefixed bone name matching the dag
     (<RACE><BONE>_DAG). Frame times come from the track's sleep field.
+
+    target_race with an entry in BORROW also reads the lender's WLD (tagged by
+    _eq_source_race), rewrites <LENDER><BONE> to <TARGET><BONE>, and scales
+    borrowed translations to this body's bone lengths.
     """
     _, _, map_trans, map_quat = _axis_mappers(axis)
     bone_by_suffix = {}
@@ -664,11 +759,25 @@ def build_wld_anims_multi(wlds, bones, axis='nonzone'):
         if nm.endswith('_DAG'):
             bone_by_suffix[nm[:-len('_DAG')]] = b.index
 
+    target = (target_race or '').upper()
+    lender_code = BORROW.get(target, '')
+    lender_rest = {}
+    if lender_code:
+        for wld in wlds:
+            if wld is not None and \
+                    (getattr(wld, '_eq_source_race', '') or '').upper() == lender_code:
+                lender_rest = _wld_rest_map(wld)
+                break
+    rest_locals = rest_local_matrices(bones)
+    own_rest = [mat43_decompose(m) for m in rest_locals]
+
     anim_tracks = {}
     seen_track_names = set()
     for wld in wlds:
         if wld is None:
             continue
+        src_race = (getattr(wld, '_eq_source_race', '') or '').upper()
+        is_lender = bool(lender_code and src_race == lender_code)
         for track in wld.get_fragments_of_type(FRAG_TRACK):
             if not isinstance(track, WldTrack):
                 continue
@@ -678,37 +787,79 @@ def build_wld_anims_multi(wlds, bones, axis='nonzone'):
             if name in seen_track_names:
                 continue
             seen_track_names.add(name)
-            anim_name = name[:3]
+            clip = name[:3]
             rest = name[3:-len('_TRACK')]
             # Track names are <ANIM><RACE><BONE>, sometimes with a variant
             # character between the anim code and the race
-            # (L08A + HUF + PEPELVIS); the variant joins the anim key.
-            matches = []
-            if rest in bone_by_suffix:
-                matches.append((bone_by_suffix[rest], anim_name))
-            elif len(rest) > 1 and rest[1:] in bone_by_suffix:
-                matches.append((bone_by_suffix[rest[1:]], anim_name + rest[0]))
-            elif rest:
-                # suffix match: dag names may carry extra prefixes. Prefer the
-                # LONGEST candidate (most specific) and iterate in sorted order
-                # - iterating the dict directly picked an arbitrary bone, and
-                # an empty suffix (the actor-level "AUK_TRACK" / "ZOF_TRACK"
-                # fragments) matched every bone at once.
-                cands = [k for k in bone_by_suffix.keys() if k.endswith(rest)]
-                if cands:
-                    cands.sort(key=len, reverse=True)
-                    matches.append((bone_by_suffix[cands[0]], anim_name))
-            if not matches:
-                continue
-            bone_idx, anim_name = matches[0]
+            # (L08A + HUF + PEPELVIS); the variant joins the clip key.
+            bone_idx = -1
+            fit = None
+            source = 'own'
+            if is_lender and lender_code and lender_rest:
+                stripped = ''
+                if rest.startswith(lender_code):
+                    stripped = rest[len(lender_code):]
+                elif len(rest) > 1 and rest[1:].startswith(lender_code):
+                    stripped = rest[1 + len(lender_code):]
+                    clip += rest[0]
+                if stripped:
+                    bi = bone_by_suffix.get((target + stripped).upper())
+                    if bi is None:
+                        cands = [k for k in bone_by_suffix if k.endswith(stripped)]
+                        cands.sort(key=len, reverse=True)
+                        if cands:
+                            bi = bone_by_suffix[cands[0]]
+                    lr = lender_rest.get((lender_code + stripped).upper())
+                    if lr is None:
+                        lr = lender_rest.get(stripped.upper())
+                    if bi is not None and lr is not None:
+                        bone_idx = bi
+                        fit = (lr[0], own_rest[bi][1], own_rest[bi][2][0])
+                        source = 'lender'
+            if bone_idx < 0:
+                matches = []
+                if rest in bone_by_suffix:
+                    matches.append((bone_by_suffix[rest], clip))
+                elif len(rest) > 1 and rest[1:] in bone_by_suffix:
+                    matches.append((bone_by_suffix[rest[1:]], clip + rest[0]))
+                elif rest:
+                    # suffix match: dag names may carry extra prefixes. Prefer
+                    # the LONGEST candidate, in sorted order - an empty suffix
+                    # (the actor-level AUK_TRACK) matched every bone at once.
+                    cands = [k for k in bone_by_suffix.keys() if k.endswith(rest)]
+                    if cands:
+                        cands.sort(key=len, reverse=True)
+                        matches.append((bone_by_suffix[cands[0]], clip))
+                if not matches:
+                    continue
+                bone_idx, clip = matches[0]
             tdef = wld.get_fragment_by_ref(track.track_def_ref) if track.track_def_ref > 0 else None
             if not isinstance(tdef, WldTrackDef) or not tdef.frame_transforms:
                 continue
             sleep_ms = track.frame_ms if (track.flags & 0x1 and track.frame_ms > 0) else 100
-            anim_tracks.setdefault(anim_name, {})[bone_idx] = (tdef, sleep_ms)
+            anim_tracks.setdefault(clip, {})[bone_idx] = (tdef, sleep_ms, fit, source)
+
+    # When a race borrows, each clip comes from ONE lender. Score the sources
+    # by how many bones they cover; the own race keeps the clip if it covers at
+    # least half of the best source, and a clip with under 30% coverage is
+    # dropped. Source: Everquest_Model_Viewer's best-lender selection.
+    if lender_code and lender_rest:
+        for clip, entries in list(anim_tracks.items()):
+            own_bones = set(bi for bi, e in entries.items() if e[3] == 'own')
+            lend_bones = set(bi for bi, e in entries.items() if e[3] == 'lender')
+            if not own_bones or not lend_bones:
+                continue
+            wanted = own_bones | lend_bones
+            best = max(len(own_bones), len(lend_bones))
+            chosen = 'own' if len(own_bones) >= 0.5 * best else 'lender'
+            winner = own_bones if chosen == 'own' else lend_bones
+            if len(winner) < 0.3 * len(wanted):
+                del anim_tracks[clip]
+            else:
+                anim_tracks[clip] = dict((bi, e) for bi, e in entries.items()
+                                         if e[3] == chosen)
 
     anims = []
-    rest_locals = rest_local_matrices(bones)
     for anim_name in sorted(anim_tracks.keys()):
         bone_tracks = anim_tracks[anim_name]
         # Every track in a clip must run on ONE clock. Tracks carry their own
@@ -719,7 +870,7 @@ def build_wld_anims_multi(wlds, bones, axis='nonzone'):
         # every track onto the finest rate present.
         end_t = 0.0
         min_sleep = 1000.0
-        for tdef, sleep_ms in bone_tracks.values():
+        for tdef, sleep_ms, fit, source in bone_tracks.values():
             n = len(tdef.frame_transforms)
             if n > 1:
                 end_t = max(end_t, (n - 1) * sleep_ms / 1000.0)
@@ -741,7 +892,7 @@ def build_wld_anims_multi(wlds, bones, axis='nonzone'):
             kf = NoeKeyFramedBone(b.index)
             entry = bone_tracks.get(b.index)
             if entry is not None:
-                tdef, sleep_ms = entry
+                tdef, sleep_ms, fit, source = entry
                 if sleep_ms <= 0:
                     sleep_ms = 100
                 times = []
@@ -752,8 +903,22 @@ def build_wld_anims_multi(wlds, bones, axis='nonzone'):
                     xform = decompress_track_transform(ft)
                     times.append(fi * sleep_ms / 1000.0)
                     rots.append(map_quat(xform['rotation']))
-                    trans.append(map_trans(xform['translation']))
-                    scales.append(xform.get('scale', 1.0))
+                    t = map_trans(xform['translation'])
+                    sc = xform.get('scale', 1.0)
+                    if fit is not None:
+                        # Pose fitting: turn the lender's joints but keep this
+                        # body's bone lengths and rest scale. Source: EQMV.
+                        lender_t, own_t, own_scale = fit
+                        length = math.sqrt(sum(v * v for v in lender_t))
+                        if length > 1e-6:
+                            own_len = math.sqrt(sum(v * v for v in own_t))
+                            k = own_len / length
+                            t = tuple(v * k for v in t)
+                        else:
+                            t = own_t
+                        sc = own_scale
+                    trans.append(t)
+                    scales.append(sc)
                 if rots:
                     rs = _resample_q(times, rots, frame_times)
                     kf.setRotation([NoeKeyFramedValue(frame_times[i], NoeQuat(rs[i]))

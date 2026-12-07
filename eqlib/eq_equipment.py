@@ -7,6 +7,7 @@ from eqlib.eq_wld import WldFile, WldParticleCloudDef
 from eqlib.eq_const import *
 from eqlib.eq_character import _load_eqg_models
 from eqlib.eq_particle import build_particle_placeholder_geometry
+from eqlib.eq_mat43 import model_add_mesh
 
 
 def load_equipment(archive, mdl_list):
@@ -45,7 +46,7 @@ def _load_equipment_wld(archive, mdl_list):
             try:
                 mesh = build_particle_placeholder_geometry(p)
                 if mdl_list:
-                    mdl_list[0].addMesh(mesh)
+                    model_add_mesh(mdl_list[0], mesh)
             except Exception:
                 pass
 

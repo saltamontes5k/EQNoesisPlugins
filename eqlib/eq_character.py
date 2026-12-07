@@ -11,10 +11,12 @@ from eqlib.eq_mat43 import (
     mat43_identity, mat43_multiply, mat43_from_quat_translation_scale,
     mat43_to_noemat43, mat43_inverse, quat_normalize, mat43_decompose,
     rest_local_matrices, eqg_to_yup_pos, eqg_to_yup_normal, eqg_quat,
+    bone_matrix, noemat43_to_mat43, model_material_lists, model_add_mesh,
 )
-from eqlib.eq_material import load_texture_from_archive
+from eqlib.eq_material import (load_texture_from_archive, load_animated_eqg_texture,
+                               apply_shader_features)
 from eqlib.eq_wldbuild import (build_actor_models, build_wld_anims_multi,
-                                build_bind_pose_anim, _unique_mesh_namer)
+                                build_bind_pose_anim, _unique_mesh_namer, BORROW)
 
 import math
 import re
@@ -47,6 +49,106 @@ def _find_body_mod(mod_names):
     return mod_names[0] if mod_names else None
 
 
+def _lay_model_name(data):
+    """First name in an EQGL layout: the model these textures are assigned to.
+
+    Layout: 'EQGL', version, size, count, then null-terminated names. Neither
+    EQMV nor the old plugin reads .lay; the name is enough to say where the
+    geometry lives. Source: the archive bytes (e.g. anasti_sul_cloth.eqg).
+    """
+    if not data or data[:4] != b'EQGL':
+        return ''
+    names = re.findall(br'[ -~]{3,}', data[16:])
+    return names[0].decode('latin-1') if names else ''
+
+
+def _effect_marker_material(model, color, additive):
+    """Register a reusable marker material; EQMV maps EDD tint and blending."""
+    name = 'particle_mat_%d%d%d_%d' % (color[0], color[1], color[2],
+                                       1 if additive else 0)
+    mats = model_material_lists(model)[1]
+    for mat in mats:
+        if mat.name == name:
+            return name
+    mat = NoeMaterial(name, '')
+    mat.setDiffuseColor(NoeVec4([color[0] / 255.0, color[1] / 255.0,
+                                 color[2] / 255.0, 1.0]))
+    try:
+        mat.setFlags(getattr(noesis, 'NMATFLAG_BASICBLEND', 0))
+        mat.setBlendMode('GL_ONE', 'GL_ONE' if additive else 'GL_ONE_MINUS_SRC_ALPHA')
+    except Exception:
+        pass
+    mats.append(mat)
+    return name
+
+
+def _marker_position(pt, model):
+    """A .pts point in model space; a named bone makes it bone-local."""
+    pos = eqg_to_yup_pos(pt['translation'])
+    bone_name = (pt.get('bone_name') or '').upper()
+    if not bone_name or bone_name == 'ATTACH_TO_ORIGIN':
+        return pos
+    bone = None
+    for b in model.bones:
+        if b.name.upper() == bone_name:
+            bone = b
+            break
+    if bone is None:
+        return pos
+    m = noemat43_to_mat43(bone_matrix(bone))
+    return (m[0] * pos[0] + m[1] * pos[1] + m[2] * pos[2] + m[3],
+            m[4] * pos[0] + m[5] * pos[1] + m[6] * pos[2] + m[7],
+            m[8] * pos[0] + m[9] * pos[1] + m[10] * pos[2] + m[11])
+
+
+def _attach_effect_markers(archive, model):
+    """Upgrade the old generic markers with EDD tint/size and bone attachment."""
+    from eqlib.eq_particle import (parse_pts, parse_prt, load_edd_from_client,
+                                   build_particle_placeholder_geometry, edd_color,
+                                   edd_size, edd_additive)
+    edd = load_edd_from_client()
+    pts_by_name = {}
+    for fn in archive.get_file_names():
+        if fn.lower().endswith('.pts'):
+            for pt in parse_pts(archive.get_file(fn) or b''):
+                pts_by_name.setdefault(pt['name'].upper(), pt)
+
+    jobs = []
+    for fn in archive.get_file_names():
+        if not fn.lower().endswith('.prt'):
+            continue
+        for rec in parse_prt(archive.get_file(fn) or b''):
+            eid = rec.get('id', -1)
+            emitter = edd[eid] if 0 <= eid < len(edd) else None
+            pt = pts_by_name.get((rec.get('particle_point') or '').upper())
+            if emitter is not None and pt is not None:
+                jobs.append((pt, emitter))
+    if not jobs:
+        jobs = [(pt, None) for pt in pts_by_name.values()]
+
+    for pt, emitter in jobs[:64]:
+        color = edd_color(emitter)
+        size = edd_size(emitter)
+        additive = edd_additive(emitter)
+        mat_name = _effect_marker_material(model, color, additive)
+        dummy = type('Dummy', (), {
+            'spawn_type': 0, 'gravity': 0.0, 'spawn_radius': size,
+            'spawn_normal': (0.0, 0.0, 1.0), 'tint': color + (255,),
+            'lifespan': 1000, 'spawn_rate': 1, 'spawn_velocity': (0.0, 0.0, 1.0),
+        })
+        model_add_mesh(model, build_particle_placeholder_geometry(
+            dummy, _marker_position(pt, model), mat_name))
+
+
+def _maybe_attach_effects(archive, mdl_list):
+    if not mdl_list:
+        return
+    try:
+        _attach_effect_markers(archive, mdl_list[0])
+    except Exception as e:
+        print("[EQ] effect markers skipped: %s" % str(e))
+
+
 def _load_eqg_models(archive, mdl_list):
     """EQG characters and equipment.
 
@@ -72,6 +174,12 @@ def _load_eqg_models(archive, mdl_list):
                 stem = fn.rsplit('.', 1)[0].lower()
                 model_id = stem.rsplit('_', 1)[-1]
                 anims_by_id.setdefault(model_id, []).append((fn, ani))
+                # Zone props animate as "<model>_default.ani" while the model
+                # is "<model>.mod" (obj_lamp_fire_default.ani ->
+                # obj_lamp_fire.mod): register the alias, or those prop
+                # animations never reach their model.
+                if stem.endswith('_default') and len(stem) > len('_default'):
+                    anims_by_id.setdefault(stem[:-len('_default')], []).append((fn, ani))
         except Exception as e:
             print("[EQ Char] ani parse error %s: %s" % (fn, str(e)))
 
@@ -94,6 +202,7 @@ def _load_eqg_models(archive, mdl_list):
             print("[EQ Char] MDS build error %s: %s" % (mds_fn, str(e)))
 
     if mds_names and built:
+        _maybe_attach_effects(archive, mdl_list)
         return 1
 
     # .mod files: one body with parts, plus standalone skinned items
@@ -170,34 +279,25 @@ def _load_eqg_models(archive, mdl_list):
         has_lay = any(fn.lower().endswith('.lay') for fn in archive.get_file_names())
         has_geo = mod_names or mds_names or archive.has_file_containing('.wld')
         if has_lay and not has_geo:
-            print("[EQ] Archive is an armor layout (.lay) + textures only; the "
-                  "geometry lives in the race model archive, so there is nothing "
-                  "to preview here.")
+            targets = []
+            for fn in archive.get_file_names():
+                if fn.lower().endswith('.lay'):
+                    target = _lay_model_name(archive.get_file(fn))
+                    if target:
+                        targets.append(target)
+            print("[EQ] Archive is an armor layout (.lay) + textures only; it "
+                  "assigns textures to %s in the race model archive, so there is "
+                  "nothing to preview here."
+                  % (', '.join(sorted(set(targets))) if targets else 'a model'))
         elif not has_geo:
             print("[EQ] Archive holds no model geometry (no .wld/.mod/.mds); "
                   "nothing to preview here.")
         return 0
 
-    # attachment-point markers from .pts files
-    for fn in archive.get_file_names():
-        if fn.lower().endswith('.pts') and mdl_list:
-            pts_data = archive.get_file(fn)
-            if pts_data:
-                try:
-                    from eqlib.eq_particle import parse_pts, build_particle_placeholder_geometry
-                    for pt in parse_pts(pts_data):
-                        mesh = build_particle_placeholder_geometry(
-                            type('Dummy', (), {
-                                'spawn_type': 3, 'gravity': 0.0,
-                                'spawn_radius': 0.3, 'spawn_normal': pt['translation'],
-                                'tint': (255, 128, 0, 255), 'lifespan': 1000,
-                                'spawn_rate': 1, 'spawn_velocity': pt['translation'],
-                            })(),
-                            eqg_to_yup_pos(pt['translation']),
-                        )
-                        mdl_list[0].addMesh(mesh)
-                except Exception:
-                    pass
+    # Effect markers: .prt records their .pts points and the client's
+    # actoremittersnew.edd supply the size, colour and additive flag. Without
+    # those files, fall back to one marker per .pts point.
+    _maybe_attach_effects(archive, mdl_list)
 
     return 1
 
@@ -287,9 +387,15 @@ def _build_noe_bones_from_mod(mod_bones):
                 name_map[bone.name.lower()] = new_idx
 
     if not local_mats:
+        # Boneless models (static items, zone props) still need a root bone for
+        # the builder below, and rest_scales must get the matching entry:
+        # leaving it short raised "list index out of range" and dropped every
+        # 0-bone .mod (anniversary shields, hats, props) - some archives came
+        # back with no models at all.
         local_mats.append(mat43_identity())
         bone_names.append('root')
         bone_parents.append(-1)
+        rest_scales.append((1.0, 1.0, 1.0))
 
     # compose world bind matrices (parents are always created first)
     worlds = []
@@ -375,12 +481,19 @@ def _build_mod_materials(model, archive):
     for mat_info in model.materials:
         tex_name = _diffuse_texture_name(mat_info)
         tex = None
+        frames = []
         if tex_name and archive:
-            tex = load_texture_from_archive(archive, tex_name)
-        noe_mat = NoeMaterial(mat_info.name or 'mat', tex_name if tex else '')
-        _apply_shader_flags(noe_mat, mat_info.shader)
+            frames = load_animated_eqg_texture(archive, tex_name, canonical_name=tex_name)
+            if not frames:
+                tex = load_texture_from_archive(archive, tex_name)
+        noe_mat = NoeMaterial(mat_info.name or 'mat',
+                              tex_name if (tex is not None or frames) else '')
+        apply_shader_features(noe_mat, mat_info.shader, mat_info.properties,
+                              archive, tex_list)
         mat_list.append(noe_mat)
-        if tex is not None:
+        if frames:
+            tex_list.extend(frames)
+        elif tex is not None:
             tex_list.append(tex)
     if not mat_list:
         mat_list.append(NoeMaterial('default', ''))
@@ -461,7 +574,9 @@ def _build_mod_model(mod, src_name, archive, bones, bone_map, orig_to_new,
     if bones:
         tpose = build_bind_pose_anim(bones)
         if tpose is not None:
-            anims.append(tpose)
+            # First: Noesis opens on the first animation, so this is what
+            # makes a skinned model show its bind pose instead of mid-clip.
+            anims.insert(0, tpose)
 
     mats = NoeModelMaterials(tex_list, mat_list)
     mdl = NoeModel(all_meshes, bones, anims, mats)
@@ -483,6 +598,21 @@ def _mod_parent_list(mod_bones):
     return parents
 
 
+def _part_root_bone(src_name):
+    """Body bone a part's ROOT_BONE stands for, from its filename.
+
+    EQMV loadParts: dkm_03_00_legl_thgh.mod -> LEGL_THGH; hair and tattoo
+    parts hang off head_head. The fallback is the literal root_bone/root.
+    """
+    name = src_name.rsplit('\\', 1)[-1].rsplit('/', 1)[-1].lower()
+    match = re.match(r'^[a-z0-9]+_\d\d_\d\d_(.+)\.mod$', name)
+    if match:
+        return match.group(1)
+    if '_hair_' in name or '_tattoo_' in name:
+        return 'head_head'
+    return ''
+
+
 def _build_mod_part_meshes(pmod, src_name, archive, body_mdl, body_bone_map,
                            body_inv_binds):
     """Outfit/hair/tattoo pieces skinned onto the body skeleton (bones are
@@ -494,16 +624,16 @@ def _build_mod_part_meshes(pmod, src_name, archive, body_mdl, body_bone_map,
         return
     tex_list, mat_list = _build_mod_materials(pmod, archive)
 
-    body_mats = body_mdl.mats
+    body_textures, body_mats = model_material_lists(body_mdl)
     for t in tex_list:
-        if not any(x.name == t.name for x in body_mats.textures):
-            body_mats.textures.append(t)
+        if not any(x.name == t.name for x in body_textures):
+            body_textures.append(t)
     mat_index_map = {}
     for m in mat_list:
-        existing = next((i for i, mm in enumerate(body_mats.materials) if mm.name == m.name), None)
+        existing = next((i for i, mm in enumerate(body_mats) if mm.name == m.name), None)
         if existing is None:
-            body_mats.materials.append(m)
-            mat_index_map[m.name] = len(body_mats.materials) - 1
+            body_mats.append(m)
+            mat_index_map[m.name] = len(body_mats) - 1
         else:
             mat_index_map[m.name] = existing
 
@@ -524,7 +654,11 @@ def _build_mod_part_meshes(pmod, src_name, archive, body_mdl, body_bone_map,
                 mapped = body_name_map[nm]
                 break
             if nm == 'root_bone':
-                mapped = body_name_map.get('root_bone', body_name_map.get('root', 0))
+                root_name = _part_root_bone(src_name)
+                mapped = body_name_map.get(root_name, -1)
+                if mapped < 0:
+                    mapped = body_name_map.get('root_bone',
+                                               body_name_map.get('root', 0))
                 break
             if cur < 0:
                 break
@@ -600,7 +734,9 @@ def _build_mds_model(mds, src_name, archive, anims_by_id):
         anims = _build_anims_list(anims_by_id.get(stem), bones)
         tpose = build_bind_pose_anim(bones)
         if tpose is not None:
-            anims.append(tpose)
+            # First: Noesis opens on the first animation, so this is what
+            # makes a skinned model show its bind pose instead of mid-clip.
+            anims.insert(0, tpose)
 
     name_mesh = _unique_mesh_namer()
     all_meshes = []
@@ -807,15 +943,25 @@ def _companion_wlds():
         dir_path = os.path.dirname(src)
     base = os.path.basename(src).lower()
     stem = base.rsplit('.', 1)[0] if '.' in base else base
+    match = re.match(r'^global([a-z]{3})_chr$', stem)
+    target = match.group(1).upper() if match else ''
+    lender = BORROW.get(target, '')
 
     companions = []
     if stem.endswith('_chr'):
         companions.append(stem[:-len('_chr')] + '_chr2.s3d')
-        companions.append('global3_chr.s3d')
+        if not lender:
+            companions.append('global3_chr.s3d')
     elif stem.endswith('_chr2'):
-        companions.append('global3_chr.s3d')
+        if not lender:
+            companions.append('global3_chr.s3d')
     else:
         companions.append(stem + '_chr2.s3d')
+    if lender:
+        # Everquest_Model_Viewer BORROW: these races keep only rest tracks in
+        # their own archive and use the lender's animation set in game.
+        companions.append('global%s_chr.s3d' % lender.lower())
+        companions.append('global%s_chr2.s3d' % lender.lower())
 
     wlds = []
     for name in companions:
@@ -831,13 +977,17 @@ def _companion_wlds():
                 if fn.lower().endswith('.wld'):
                     wd = comp.get_file(fn)
                     if wd:
-                        wlds.append(WldFile(wd))
+                        w = WldFile(wd)
+                        w._eq_source_race = lender if (
+                            lender and name.lower().startswith('global' + lender.lower())
+                        ) else target
+                        wlds.append(w)
         except Exception as e:
             print("[EQ WLD Char] companion %s: %s" % (name, str(e)))
     return wlds
 
 
-def _attach_companion_anims(models):
+def _attach_companion_anims(models, target_race=''):
     """Pull animations from companion archives into each skinned model."""
     if not models:
         return
@@ -848,7 +998,8 @@ def _attach_companion_anims(models):
         if not mdl.bones:
             continue
         try:
-            anims = build_wld_anims_multi(companions, mdl.bones, 'nonzone')
+            anims = build_wld_anims_multi(companions, mdl.bones, 'nonzone',
+                                          target_race=target_race)
             if anims:
                 mdl.anims = list(mdl.anims) + anims
         except Exception as e:
@@ -864,7 +1015,17 @@ def _load_character_wld(archive, mdl_list):
     if wld_data is None:
         return 0
 
+    try:
+        import os
+        src = rapi.getLastCheckedName() or ''
+        stem = os.path.basename(src).rsplit('.', 1)[0].lower()
+        match = re.match(r'^global([a-z]{3})_chr$', stem)
+        target_race = match.group(1).upper() if match else ''
+    except Exception:
+        target_race = ''
+
     wld = WldFile(wld_data)
+    wld._eq_source_race = target_race
 
     try:
         models = build_actor_models(wld, archive, axis='nonzone', with_anims=True)
@@ -874,7 +1035,7 @@ def _load_character_wld(archive, mdl_list):
         traceback.print_exc()
         models = []
     if models:
-        _attach_companion_anims(models)
+        _attach_companion_anims(models, target_race)
         mdl_list.extend(models)
         return 1
 

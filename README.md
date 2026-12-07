@@ -10,7 +10,7 @@ Preview and export EverQuest zone, character, and equipment models directly in N
 - **EQG characters/creatures** — `.mod` bodies with outfit/hair parts skinned onto the body skeleton, `.mds` creatures (body + head, 32-byte vertices), per-vertex weights
 - **Animations** — EQGA `.ani` files (absolute-millisecond keys) and WLD track fragments both build Noesis keyframed animations, including bone-scale tracks
 - **Equipment** — weapon/armor `.eqg` items load individually rigged where skinned, with attachment-point markers from `.pts`
-- **Textures** — DDS (DXT1/3/5 and uncompressed RGB/RGBA via channel masks), BMP (8-bit palettised incl. cut-out masking, 24/32-bit, client row order), TGA (24/32-bit, raw + RLE); `Chroma*` shaders and WLD cut-out render methods get an alpha test, so masked pages cut out instead of drawing solid; Luclin armor-page layering (`<page>.dds_layer`) composited over the skin page
+- **Textures** — DDS (DXT1/3/5 and uncompressed RGB/RGBA via channel masks), BMP (8-bit palettised incl. cut-out masking, 24/32-bit, client row order), TGA (24/32-bit, raw + RLE); `Chroma*`/`Alpha*` shaders and WLD cut-out render methods get an alpha test, so masked pages cut out instead of drawing solid. The Luclin `<page>.dds_layer` overlay is parsed and mapped, but the compositor only handles RGBA pages — every layer page in the client is DXT, so skin pages still draw alone (see Known Issues)
 
 ## Installation
 
@@ -30,7 +30,7 @@ Open any `.s3d` or `.eqg` file from your EverQuest installation. Content type is
 | `ala.eqg` | Character (EQG/MDS) | Creature body, rigged, 20 anims |
 | `dkm.eqg` | Character (EQG) | Drakkin body + outfit parts, 90 anims |
 | `fireelfchain.eqg` | Equipment | Skinned Hero's Forge pieces |
-| `it110800.eqg` | Equipment | Rigged/static item + `.pts` markers |
+| `IT100024.eqg` | Equipment | Static item (no skeleton) + `.pts` markers |
 
 Character archives also find animations in sibling archives in the same folder (`<race>_chr2.s3d`, `global3_chr.s3d`), so open files from your EverQuest directory for the full animation sets.
 
@@ -56,6 +56,8 @@ Command-line export works too: `Noesis64.exe ?cmode "D:\EverQuest\ala.eqg" "out.
 - Texture-only or animation-only archives (e.g. `bmpwad*.s3d`, `*_chr2.s3d` without geometry) load no models by design
 - Armor **layout archives** (`<item>.eqg` containing only a `.lay` file + textures, e.g. `anasti_sul_cloth.eqg`) hold no geometry — the `.lay` assigns textures to a model that lives in the race's archive — so nothing can be previewed; the log explains this when it happens
 - Classic races borrow animations from `global3_chr.s3d`; pose-blending and cross-race track fitting (as in Everquest_Model_Viewer) is not implemented
+- Luclin armor-page layering: the `<page>.dds_layer` overlay is parsed, but compositing needs both pages as RGBA and every shipped layer page is DXT, so it currently returns the skin page unchanged
+- LOD models (`<code>_lod1.mod`, …) are listed as extra models next to the full-detail one
 
 ## License
 

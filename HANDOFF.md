@@ -184,3 +184,48 @@ Known rough edges: EQ's untextured "Failsafe" blocker planes (arena has 960 such
 ---
 
 *Primary sources: Everquest_Model_Viewer (`eqg_viewer.html` — readPFS/readMOD/readMDS/readANI/wldMesh/wldMesh2C/wldSkeleton/decodeTrack/wldMaterial/readPTS/readPRT), the shipped Noesis plugins (fmt_ue4/fmt_gamebryo_nif/fmt_oblivion_nif for the skinning convention), and numerical diffs against EQMV's posed output on real game data.*
+
+---
+
+## 9. 2026-12-06 — audit against Blockeeeworldz (mukluk4/Blockeeeworldz)
+
+The toy-brick project contains independent readers for the same formats plus notes on what the client
+demanded. Every format claim was mapped onto the parsers here and checked against the whole client
+(3,807 archives; 100,904 `.mod`, 490 `.mds`, 7,605 `.ani`, 1,141 WLDs). Full write-up:
+`AUDIT_BLOCKEEEWORLDZ.md` in the working repo.
+
+**Confirmed (no change):** PFS layout/CRC names, WLD fragment/name encoding, 0x36 counts including the
+vertex-texture runs, 0x10/0x12/0x13 layouts (738,421 tracks, all 16-byte frames), shift `/256` and the
+8th value as bone scale, bone-space vs model-space vertex conventions, winding, the
+`0x30 -> 0x05 -> 0x04 -> 0x03` texture chain, the bitmap list's count field being N-1 (6,981 layered
+pages), firstChild+sibling bone trees, conjugated EQG quats, absolute `.ani` timestamps, and the
+magic-first texture V rule (21,339 `.bmp`-named files are DDS).
+
+**Fixed in this pass:**
+
+1. Boneless `.mod` models raised `IndexError` on `rest_scales[i]` and were dropped — 55,590 of
+   100,889 `.mod` have zero bones, and 895 archives consist entirely of them (all item archives,
+   anniversary shields, …). One `rest_scales.append` in the empty-skeleton branch.
+2. `.mds` files that declare weight records but store none (`frostfellelfhat.eqg`) unpacked past EOF
+   and lost the model; weight records are now read as 36-byte slices and stop at the end.
+3. `.ter` read a second UV array unconditionally; 17 terrains do not have one and lost their ground.
+   Read it only when the bytes are there.
+4. WLD skinned characters had the axis frame applied **twice** to every vertex (`D·W·D⁻¹` on the bone
+   matrix and `D` again on the result): grimlings stretched, teeth floated outside the head. The
+   bone-space vertex now carries `D` into the matrix. Verified against Everquest_Model_Viewer's rest
+   geometry: auk_chr, gmn_chr and globalhuf_chr match to 0.0000 (max 0.000); before, 1.11 units median.
+5. Zero pen colour (EQ's "no tint", e.g. every material in `acrylia.s3d`) became a black diffuse and
+   painted whole zones black; a zero pen is now white.
+6. `T-Pose` is now the **first** clip on every skinned model, so a file opens in its bind pose instead
+   of mid-animation.
+7. 8-bit BMP palettes are read at their real size (`biClrUsed`), not 256 entries.
+8. TGA pages take the DDS V rule (they are decoded top-down); 12 `sky.s3d` pages were double-flipped.
+9. PFS names resolve through the entry CRC first, falling back to data-offset order.
+10. Outfit/hair/tattoo parts merge through `NoeModel.modelMats`/`texList`/`matList` (the repository
+    tree still read `.mats`, which the host does not have).
+11. `<model>_default.ani` prop animations attach to `<model>.mod`.
+
+**Still open:** `.dds_layer` compositing needs a DXT decoder (all layer pages are DXT); new-format WLD
+(0x1000C800) tracks are unexercised (6 archives, none with a track); `.mds` vertex stride is 32 for
+every shipped file but version 3 would need 44; LOD models are listed as separate models; `.lay`
+variant tables are ignored.

@@ -5,7 +5,8 @@ import rapi
 from eqlib.eq_pfs import PfsArchive
 from eqlib.eq_wld import WldFile
 from eqlib.eq_const import *
-from eqlib.eq_material import load_texture_from_archive
+from eqlib.eq_material import (load_texture_from_archive, load_animated_eqg_texture,
+                               apply_shader_features)
 from eqlib.eq_mat43 import (
     wld_zone_pos, wld_zone_nrm, wld_zone_trans, wld_zone_quat,
     mat43_from_quat_translation_scale, quat_multiply, quat_from_axis_angle,
@@ -14,7 +15,7 @@ from eqlib.eq_mat43 import (
 from eqlib.eq_wldbuild import build_actor_models, build_all_meshes_model, _unique_mesh_namer
 from eqlib.eq_ter import EqgTerFile
 from eqlib.eq_zon import EqgZonFile
-from eqlib.eq_mod import EqgModFile
+from eqlib.eq_mod import EqgModFile, EqgMdsFile, EqgModFace
 
 
 # Instance + terrain vertex budget. A big zone (arginhiz has 7650 instances
@@ -106,12 +107,16 @@ class _SceneMaterials(object):
             return self._index[key], tex_name
         idx = len(self.materials)
         tex = None
+        frames = []
         if tex_name:
-            tex = load_texture_from_archive(self.archive, tex_name)
-        noe_mat = NoeMaterial(name, tex_name if tex is not None else '')
+            frames = load_animated_eqg_texture(self.archive, tex_name, canonical_name=tex_name)
+            if not frames:
+                tex = load_texture_from_archive(self.archive, tex_name)
+        has_tex = tex is not None or bool(frames)
+        noe_mat = NoeMaterial(name, tex_name if has_tex else '')
         # Untextured terrain/patch materials (EQ's "FailsafeShader", blocker
         # planes) otherwise glare pure white; grey reads as unpainted geometry.
-        if tex is None:
+        if not has_tex:
             r, g, b, a = 140, 140, 140, 255
         elif mat_info is not None and hasattr(mat_info, 'rgb_pen'):
             r, g, b, a = mat_info.rgb_pen
@@ -119,11 +124,15 @@ class _SceneMaterials(object):
             r, g, b, a = 255, 255, 255, 255
         noe_mat.setDiffuseColor(NoeVec4([r / 255.0, g / 255.0, b / 255.0, a / 255.0]))
         try:
-            from eqlib.eq_character import _apply_shader_flags
-            _apply_shader_flags(noe_mat, getattr(mat_info, 'shader', '') if mat_info is not None else '')
+            apply_shader_features(noe_mat,
+                                  getattr(mat_info, 'shader', '') if mat_info is not None else '',
+                                  getattr(mat_info, 'properties', None),
+                                  self.archive, self.textures)
         except Exception:
             pass
-        if tex is not None:
+        if frames:
+            self.textures.extend(frames)
+        elif tex is not None:
             self.textures.append(tex)
         self.materials.append(noe_mat)
         self._index[key] = idx
@@ -229,6 +238,32 @@ def _transform_normal(m, n):
     return (x, y, z)
 
 
+class _FlatModel(object):
+    """A .mds flattened into the .mod shape the instance builder consumes."""
+
+
+def _mds_as_mod(mds):
+    """Combine a .mds's pieces into one vertex/face list (EQMV's .mds->.mod alias).
+
+    A .zon names props as .mod even when the archive ships them as .mds. The
+    piece offsets have to be added to each face's vertex indices.
+    """
+    flat = _FlatModel()
+    flat.materials = mds.materials
+    flat.vertices = []
+    flat.faces = []
+    for piece in mds.models:
+        base = len(flat.vertices)
+        flat.vertices.extend(piece.vertices)
+        for face in piece.faces:
+            out = EqgModFace()
+            out.indices = tuple(index + base for index in face.indices)
+            out.material_index = face.material_index
+            out.flags = face.flags
+            flat.faces.append(out)
+    return flat
+
+
 def _build_instance_meshes(archive, zon, ter_instances, bank, label, out_meshes, budget):
     """Every .mod the .zon places, baked into one mesh per material."""
     from eqlib.eq_mat43 import eqg_to_yup_pos, eqg_to_yup_normal
@@ -242,12 +277,21 @@ def _build_instance_meshes(archive, zon, ter_instances, bank, label, out_meshes,
         if not name or not name.lower().endswith('.mod'):
             continue
         data = archive.get_file(name)
+        mds_alias = ''
+        if data is None and name.lower().endswith('.mod'):
+            mds_alias = name[:-4] + '.mds'
+            data = archive.get_file(mds_alias)
         if data is None:
             missing += 1
             continue
         if name.lower() not in mod_cache:
             try:
-                mod_cache[name.lower()] = EqgModFile(data)
+                if data[:4] == b'EQGS':
+                    if mds_alias:
+                        print("[EQ Zone] %s: .zon names a .mod, using %s" % (name, mds_alias))
+                    mod_cache[name.lower()] = _mds_as_mod(EqgMdsFile(data))
+                else:
+                    mod_cache[name.lower()] = EqgModFile(data)
             except Exception:
                 mod_cache[name.lower()] = None
         mod = mod_cache[name.lower()]

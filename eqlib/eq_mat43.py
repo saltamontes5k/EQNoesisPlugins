@@ -254,6 +254,35 @@ def mat43_decompose(m):
          m[8]/sx, m[9]/sy, m[10]/sz, 0.0)
     return mat43_to_quat(r), t, (sx, sy, sz)
 
+def model_add_mesh(model, mesh):
+    """Append a mesh to a NoeModel (the real class has no addMesh method)."""
+    meshes = getattr(model, 'meshes', None)
+    if meshes is None:
+        return
+    meshes.append(mesh)
+
+
+def model_material_lists(model):
+    """(textures, materials) from a NoeModel, across host versions.
+
+    The real inc_noesis stores them as model.modelMats with .texList/.matList;
+    the offline harness stub used model.mats with .textures/.materials. Both
+    are accepted here so a stub-only attribute can never hide a host failure.
+    """
+    holder = getattr(model, 'modelMats', None)
+    if holder is None:
+        holder = getattr(model, 'mats', None)
+    if holder is None:
+        return [], []
+    textures = getattr(holder, 'texList', None)
+    if textures is None:
+        textures = getattr(holder, 'textures', [])
+    materials = getattr(holder, 'matList', None)
+    if materials is None:
+        materials = getattr(holder, 'materials', [])
+    return textures, materials
+
+
 def bone_matrix(b):
     """The NoeMat43 of a NoeBone, across host versions.
 

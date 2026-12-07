@@ -94,8 +94,15 @@ class EqgTerFile(object):
             self.faces.append(f)
 
         if self.version < 3:
-            for i in range(min(vertex_count, len(self.vertices))):
-                self.vertices[i].uv2 = struct.unpack('<2f', stream.read(8))
+            # A second uv2 array follows the faces in most v<=2 files, but not
+            # all: 17 of the client's terrains (chambersa/b/c, anguish's
+            # ter_island, bloodfields, causeway...) go straight to the excess
+            # word. Reading the array unconditionally ran off the end and cost
+            # those zones their ground ("unpack requires a buffer of 8 bytes").
+            remaining = len(data) - stream.tell()
+            if remaining >= vertex_count * 8:
+                for i in range(min(vertex_count, len(self.vertices))):
+                    self.vertices[i].uv2 = struct.unpack('<2f', stream.read(8))
 
         if len(data) - stream.tell() >= 4:
             self.excess = struct.unpack('<I', stream.read(4))[0]
