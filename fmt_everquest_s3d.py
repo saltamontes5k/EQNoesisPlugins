@@ -1,4 +1,5 @@
 from inc_noesis import *
+import os
 import noesis
 import rapi
 
@@ -6,7 +7,9 @@ from eqlib.eq_pfs import PfsArchive
 from eqlib.eq_const import *
 
 # Diagnostic log for real-host failures (Noesis swallows print output).
-_DEBUG_LOG = r'C:\Users\pyrolisk\AppData\Local\Temp\opencode\noeseq_debug.log'
+# Keep it in the OS temp dir - never a developer-specific absolute path.
+_DEBUG_LOG = os.path.join(os.environ.get('TEMP') or os.environ.get('TMP') or '.',
+                          'noeseq_debug.log')
 
 
 def _dbg(message):
@@ -26,6 +29,12 @@ def registerNoesisTypes():
     handle2 = noesis.register("EverQuest S3D/EQG", ".eqg")
     noesis.setHandlerTypeCheck(handle2, eqCheckType)
     noesis.setHandlerLoadModel(handle2, eqLoadModel)
+
+    # Tools > EverQuest Animation Cycler: Fast Back / Fast Forward clip
+    # buttons plus the T-Pose jump.  The format loader feeds this module the
+    # full clip catalog and pauses autoplay on every preview load.
+    from eqlib.eq_animctl import register_cycler_tool
+    register_cycler_tool()
 
     # No noesis.logPopup() here: it pops a modal Debug Log window on every
     # startup. Debugging trick that does work in the host: temporarily add
@@ -177,4 +186,22 @@ def eqLoadModel(data, mdlList):
             print("[EQ Preflight] checks failed: %s" % str(e))
             _dbg("[EQ] preflight failed: %s" % str(e))
     _dbg("[EQ] done result=%d models=%d" % (result, len(mdlList)))
+
+    # Preview only: hold on the synthetic T-Pose clip and let the clip-cycler
+    # tool window step through animations.  apply_preview_animations() no-ops
+    # for exports and for archives without animations.
+    if result:
+        try:
+            from eqlib.eq_animctl import apply_preview_animations
+            try:
+                _preview_path = rapi.getLastCheckedName() or ''
+            except Exception:
+                _preview_path = ''
+            preview_state = apply_preview_animations(mdlList, _preview_path)
+            _dbg("[EQ Anim] applied catalog=%d current=%d autoplay_off=%s" % (
+                len(preview_state.get('catalog') or []), preview_state.get('current', 0),
+                preview_state.get('autoplay_disabled')))
+        except Exception as e:
+            print("[EQ Anim] preview setup failed: %s" % str(e))
+            _dbg("[EQ Anim] preview setup failed: %s" % str(e))
     return result

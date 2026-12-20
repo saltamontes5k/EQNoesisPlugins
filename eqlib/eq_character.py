@@ -318,8 +318,8 @@ def _build_noe_bones_from_mod(mod_bones):
 
     Noesis skins GLTF-style: it composes each bone's keyframed LOCAL
     transforms through the hierarchy and renders sum(w * posed * bindInv * v)
-    with vertices left in model space (the UE4/Oblivion loaders hand it world
-    bind matrices plus model-space verts the same way). Unkeyed bones pose at
+    with vertices left in model space (Noesis's shipped skinning loaders hand
+    it world bind matrices plus model-space verts the same way). Unkeyed bones pose at
     their bind matrix, so the mesh shows the bind pose as stored.
 
     Returns (bones, {name -> new index}, {file bone index -> new index},

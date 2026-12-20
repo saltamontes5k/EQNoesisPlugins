@@ -13,7 +13,7 @@ A Noesis model plugin (`fmt_everquest_s3d.py` + `eqlib/`) that previews and expo
 
 Content type is auto-detected per archive (zone / character / equipment). Character `.s3d` archives also pull **animations from sibling archives** in the same folder (`<race>_chr2.s3d`, `global3_chr.s3d`) via `rapi.getLastCheckedName()` / `rapi.loadIntoByteArray()` — so open files from the real EverQuest directory for full animation sets.
 
-**Deployed location:** `C:\Noesis\plugins\python\` (copy `fmt_everquest_s3d.py` + `eqlib/`). Working repo: `C:\Users\pyrolisk\Documents\proj0\NoesisEQ\` (not a git repo). Test data: `D:\EverQuest\` (1141 `.s3d`, 2667 `.eqg`).
+**Installed at:** `C:\Noesis\plugins\python\` (copy `fmt_everquest_s3d.py` + `eqlib/`). Working repo: this checkout (git; branch `dev`). Test data: a local EverQuest install (1141 `.s3d`, 2667 `.eqg`).
 
 ---
 
@@ -57,7 +57,7 @@ Content type is auto-detected per archive (zone / character / equipment). Charac
 ### Noesis skinning convention (GLTF-style, probed in-host)
 - A `NoeBone`'s matrix = the **WORLD bind transform**, passed to the constructor. Noesis stores it privately: read it back with `getMatrix()` (it lives in `_matrix`). There is **no** `.mat` attribute — assuming one broke the build of every skinned archive with `'NoeBone' object has no attribute 'mat'`. Construction validates the matrix: passing `None` throws "Invalid type provided for bone matrix".
 - Mesh vertices stay in **model space** (EQG stores bind-pose model-space verts; WLD bone-space verts get pre-posed by the bone's bind world, exact since one bone per vertex).
-- Noesis composes keyframed **LOCAL** transforms through the bone hierarchy and renders `Σ w · posed · bindInv · v`. Same as the shipped UE4/Oblivion loaders (`rapi.multiplyBones` + model-space verts).
+- Noesis composes keyframed **LOCAL** transforms through the bone hierarchy and renders `Σ w · posed · bindInv · v`. Same convention as Noesis's shipped skinning loaders (`rapi.multiplyBones` + model-space verts).
 - `NoeMat43`'s three vec3s act as matrix **rows** under `transformPoint` (probed via a throwaway plugin + cmode log). Row-packing in `mat43_to_noemat43` is correct — don't "fix" it to columns.
 - `NOEKF_SCALE_SCALAR_1` keyframes carry a **plain float**, not a `NoeVec3` (a vector hangs the exporter indefinitely).
 
@@ -113,10 +113,10 @@ Always set rotation + translation + scale for every keyed bone:
 
 **Ground truth = Zero-Hex's Everquest_Model_Viewer** (MIT; local copy at `_ref_eqmv/Everquest_Model_Viewer-main/`). Its `eqg_viewer.html` is the most reliable EQ format documentation that exists — client-verified by its author. Cross-check every parser against it before shipping.
 
-Tooling built for this (all under `C:\Users\pyrolisk\Documents\proj0\_eqtest\`):
+Tooling built for this (a local `_eqtest/` folder beside this checkout; not tracked):
 
 - **`test_plugin.py`** — offline harness: stubs `inc_noesis`/`noesis`/`rapi`, runs the full load pipeline over any list of archives, prints meshes/tris/bones/anims/textures, **summed over every model the archive builds** (so a two-model archive like `ahf.eqg` reports double). Runs on a normal CPython (3.15 here) even though Noesis itself is 3.2. Use: `python test_plugin.py D:\EverQuest\file.eqg ...`
-- **`eqmv_shot/`** — EQMV headless renderer. Chromium **is** installed (`%LOCALAPPDATA%ms-playwrightchromium-1254`); an agent sandbox that blocks process spawn reports `spawn EPERM` — that is the sandbox, not a missing browser, and it works with full filesystem access. Set `NODE_PATH` to `eqmv_shot/node_modules` and run: `node headless_shot.js <index.html> <archive> <out.png>` (`npm install playwright` + `npx playwright install chromium` if it is ever wiped), then
+- **`eqmv_shot/`** — EQMV headless renderer. Chromium **is** installed locally for Playwright; an agent sandbox that blocks process spawn reports `spawn EPERM` — that is the sandbox, not a missing browser, and it works with full filesystem access. Set `NODE_PATH` to `eqmv_shot/node_modules` and run: `node headless_shot.js <index.html> <archive> <out.png>` (`npm install playwright` + `npx playwright install chromium` if it is ever wiped), then
   `node headless_shot.js <index.html> <archive> <out.png> [anim] [seconds]`
   (built `index.html` via `build.py`; launches Chromium with `--use-gl=swiftshader`; feeds the archive via `page.setInputFiles('#file', arc)`).
 - **`eqmv_shot/dump_pose.js`** — extracts EQMV's **posed bone world matrices** for an archive+anim+time via `page.evaluate` (its `readANI/sampleTrack/trs/conjTrs/worldMatrices` are page globals). This is the ground truth for animation math.
@@ -160,7 +160,7 @@ Tooling built for this (all under `C:\Users\pyrolisk\Documents\proj0\_eqtest\`):
 9. **Multi-weight vertices** are exact (model-space + `posed·bindInv`); no approximation needed — but `NoeVertWeight` weights are renormalized, which drops zero-weight slots. Fine in practice.
 10. **WLD legacy fallback** (archives without actors) pre-poses verts statically with skeleton[0]; no weights/animation. Only hit on odd archives.
 11. **Python 3.2 constraints** — no f-strings, no `min/max(default=)`, keep per-pixel loops out of loaders (uncompressed-DDS decode is already the slowest path).
-12. **Not a git repo.** Recommend `git init` + baseline commit (the old upstream lives at `_ref_oldplugin/EQNoesisPlugins` for diffing).
+12. **Git history now exists** (`dev` branch; old upstream lives at `_ref_oldplugin/EQNoesisPlugins` for diffing).
 
 ## 7b. Modern zones — how the two new formats work
 
@@ -183,7 +183,7 @@ Known rough edges: EQ's untextured "Failsafe" blocker planes (arena has 960 such
 
 ---
 
-*Primary sources: Everquest_Model_Viewer (`eqg_viewer.html` — readPFS/readMOD/readMDS/readANI/wldMesh/wldMesh2C/wldSkeleton/decodeTrack/wldMaterial/readPTS/readPRT), the shipped Noesis plugins (fmt_ue4/fmt_gamebryo_nif/fmt_oblivion_nif for the skinning convention), and numerical diffs against EQMV's posed output on real game data.*
+*Primary sources: Everquest_Model_Viewer (`eqg_viewer.html` — readPFS/readMOD/readMDS/readANI/wldMesh/wldMesh2C/wldSkeleton/decodeTrack/wldMaterial/readPTS/readPRT), the shipped Noesis character loaders for the skinning convention, and numerical diffs against EQMV's posed output on real game data.*
 
 ---
 
@@ -229,3 +229,69 @@ magic-first texture V rule (21,339 `.bmp`-named files are DDS).
 (0x1000C800) tracks are unexercised (6 archives, none with a track); `.mds` vertex stride is 32 for
 every shipped file but version 3 would need 44; LOD models are listed as separate models; `.lay`
 variant tables are ignored.
+
+---
+
+## 10. 2026-12-19 — Hold on T-Pose + Fast Back / Fast Forward clip cycler
+
+Implemented from `ANIMATION_PREVIEW_PLAN.md` (the plan file cites the Blockeeeworldz,
+quail-addon and Noesis binary/SDK evidence). New file: `eqlib/eq_animctl.py`; `eqLoadModel` calls
+it at the end of the loader and `registerNoesisTypes` registers its Tools entry.
+
+- **Why the old T-Pose-first trick wasn't enough:** Noesis 4.474 auto-plays by default since 3.992
+  (`ReadMe.txt:1316`), so the two-key T-Pose is over in 1/30 s. `rapi.setPreviewOption("setAnimPlay", "0")`
+  is a one-shot flag read+cleared by the preview animation initialiser (`0x100f9a90` 32-bit /
+  `0x180113680` 64-bit); call it on every preview load, never in `registerNoesisTypes`. **But a
+  live host capture showed that 0 alone did not hold:** it still read `Animating at 30.0 FPS` /
+  `3.15 / 402`, while `noesis.getDataViewerSetting("Disable anim auto-play")` was `'0'` (4.474
+  auto-play default on). Setting `noesis.setDataViewerSetting("Disable anim auto-play", "1")`
+  during the load made the preview sit on T-Pose with no Animating status (same window capture
+  after 6 s). `_disable_autoplay` therefore sets **both**, and both are re-applied on a cycler
+  reload. This Data Viewer preference is global and persisted across a graceful restart in our
+  test; README documents it (turn it off if other formats should auto-play). Export loads are
+  ignored. `setAnimSpeed`/`setAngOfs` in the old docs are stale (not in 4.474); do not use them.
+- **No stock clip control exists.** The transport is three buttons — play/pause (0x77), slow speed
+  (0x76) and fast speed (0x78) — and a concatenated slider. `Next frame` / `Last frame` are
+  alternate tooltips for 0x78/0x76 only in native sequence mode (`aseq->numSeq > 1`), which Python
+  cannot create. `Cycle blend` is a material blend-mode toggle, not animation. No API gives the
+  current clip/frame/time or lets a Python plugin add preview buttons; `getInternalViewData` is an
+  opaque camera blob (used only for view preservation here).
+- **Cycler (modal tool; safe reload context):** Tools → *EverQuest Animation Cycler* opens a
+  `noewin` window (`<< Fast Back`, `T-Pose (bind pose)`, `Fast Forward >>`, `Close`, and
+  `Clip i of N: name`). A button only records the action and closes the modal window; the tool
+  method then captures the view (`noesis.setPreviewModuleRAPI` + `rapi.getInternalViewData`), sets
+  `_pending = {normalized path, index}`, calls `noesis.openFile(original path)`, restores the view,
+  and reopens the window. This follows shipped `tool_preserve_view.py` (openFile from tool-method
+  context, not from inside a WndProc). The loader consumes pending only when path+state match;
+  it attaches `[chosen clip]` to the primary model and, by name, to other models (missing clip →
+  their T-Pose), then re-applies both autoplay controls. So the preview holds at the chosen clip's
+  first frame; close the window and press F8 there to play just that clip. A fresh/manual load
+  rebuilds the full catalog and resets to T-Pose; a mismatched pending is ignored; no-animation
+  loads never call either control.
+- **Catalog/state:** full original clip list from the model with the most animations (primary),
+  `T-Pose` index 0, EQ order preserved. Selection is by exact index on the primary (handles
+  `globalhuf_chr.s3d`'s 14 duplicate names), by clip name on other models. `ahf.eqg` secondary
+  `akf` is T-Pose-only and stays at T-Pose. Static zones/T-Pose-only model cycler buttons are disabled.
+- **Tests (offline, 33/33):** `_audit/test_animctl.py` runs the real loaders and `eqLoadModel`
+  through the `_eqtest` stubs with recorders for `setAnimPlay` / `setDataViewerSetting` / `openFile`:
+  ahf initial catalog, T-Pose[0], both autoplay controls; Fast Forward → `[CRMP_BA_1]` + akf
+  fallback; wraps both ways; T-Pose button; fresh `gmf_chr.s3d` rebuild; export guard; pending
+  mismatch; `globalhuf` 159/14 dup + exact index 144 → `D03B`; no-animation load. Existing
+  `_eqtest/test_plugin.py` loaders unchanged.
+- **Live host validation:** a real Noesis launch with `ahf.eqg` reaches `loader returned 1, models=2`
+  and logs `applied catalog=14 current=0 autoplay_off=True`. Window-only PrintWindow captures (not
+  desktop) showed auto-play (`3.15 / 402`, `Animating at 30.0 FPS`) with the old settings and held
+  T-Pose with no animation status after the persistent setting was turned on. A temporary Win32
+  timer called `open_cycler_tool` directly after the load (not via the Tools menu): the real noewin
+  window showed `Clip 1 of 14: T-Pose (bind pose)` and all controls; BM_CLICK on `Fast Forward >>`
+  reopened it as `Clip 2 of 14: CRMP_BA_1` (new HWND) with `applied catalog=14 current=1
+  autoplay_off=True` in the loader log; BM_CLICK on `Close` ended the tool. Reload captures matched
+  T-Pose (CRMP_BA_1 frame 0 is rest-like), so pose change was not visually judged. **Still to check
+  by real menu/F8**: actual Tools item click, Fast Back/T-Pose/wrap, view preserved, close + F8
+  playback of the selected clip, reopening. The temporary timer plugin is not part of the repo.
+
+Known boundaries: each cycler click reloads the archive (view data is preserved, not all preview
+state); no loop/reverse flags exist for EQ characters; `EQGANLDEF` defaults remain unread;
+`T-Pose` is bind/rest pose, not `STND`. Also note pre-existing: `eq_zone.load_zone:44` requests
+`with_anims=False` yet `build_actor_models:587-592` still adds a lone T-Pose to named WLD zone actors
+(T-Pose-only).
