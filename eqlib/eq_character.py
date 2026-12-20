@@ -914,12 +914,13 @@ def _build_ani_from_eqga(ani, bones, anim_name):
                                  type=noesis.NOEKF_SCALE_VECTOR_3)
         kf_bones.append(kf_bone)
 
-    fps = 30.0
-    if max_time > 0:
-        first_track = all_frames[next(iter(all_frames))]
-        fps = max(1.0, len(first_track[0]) / max_time)
-
-    return NoeKeyFramedAnim(anim_name, bones, kf_bones, fps)
+    # Noesis plays the preview timeline at its 30 fps preview rate by default
+    # (Data Viewer -> Other -> "Always use anim framerate" is off).  Declaring
+    # the source key-count/duration here made each clip advance 30/declared
+    # times too fast (ahf's ~15 fps clips ran nearly 2x).  Declare the 30 fps
+    # preview rate so the sampled frame count is duration*30 and playback is
+    # real-time, like the Blender/quail import.
+    return NoeKeyFramedAnim(anim_name, bones, kf_bones, 30.0)
 
 
 # ===================================================================

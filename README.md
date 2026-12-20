@@ -47,6 +47,8 @@ Noesis's built-in animation bar has no clip selector: slow down / speed up only 
 
 Because Noesis 4.474's auto-play preference otherwise overrides the loader-level `setAnimPlay` request, loading an EverQuest preview turns on the Data Viewer's **Disable anim auto-play** setting (Other → Persistent settings). That is a global, persistent Noesis preference: turn it back off there if you want other formats to auto-play.
 
+Playback now uses Noesis's 30 fps preview rate for its sample grid while keys stay on the source seconds clock, so clips run at their authored speed (earlier, declaring the lower per-clip key rate made e.g. 15 fps ahf clips play almost twice as fast as the Blender/quail import).
+
 Command-line export works too: `Noesis64.exe ?cmode "D:\EverQuest\ala.eqg" "out.obj"`
 
 ## Format notes (verified against Everquest_Model_Viewer)

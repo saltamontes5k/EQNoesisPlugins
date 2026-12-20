@@ -272,7 +272,7 @@ it at the end of the loader and `registerNoesisTypes` registers its Tools entry.
   `T-Pose` index 0, EQ order preserved. Selection is by exact index on the primary (handles
   `globalhuf_chr.s3d`'s 14 duplicate names), by clip name on other models. `ahf.eqg` secondary
   `akf` is T-Pose-only and stays at T-Pose. Static zones/T-Pose-only model cycler buttons are disabled.
-- **Tests (offline, 33/33):** `_audit/test_animctl.py` runs the real loaders and `eqLoadModel`
+- **Tests (offline, 34/34):** `_audit/test_animctl.py` runs the real loaders and `eqLoadModel`
   through the `_eqtest` stubs with recorders for `setAnimPlay` / `setDataViewerSetting` / `openFile`:
   ahf initial catalog, T-Pose[0], both autoplay controls; Fast Forward → `[CRMP_BA_1]` + akf
   fallback; wraps both ways; T-Pose button; fresh `gmf_chr.s3d` rebuild; export guard; pending
@@ -295,3 +295,42 @@ state); no loop/reverse flags exist for EQ characters; `EQGANLDEF` defaults rema
 `T-Pose` is bind/rest pose, not `STND`. Also note pre-existing: `eq_zone.load_zone:44` requests
 `with_anims=False` yet `build_actor_models:587-592` still adds a lone T-Pose to named WLD zone actors
 (T-Pose-only).
+
+---
+
+## 11. 2026-12-19 — Real-time playback after a Blender MCP comparison (30 fps preview override)
+
+After the cycler landed, a Blender 5.3 + MCP for Blender check (`ae3.eqg` imported via the quail
+add-on, scene 24 fps, `walk_ba_1_ae3` = 33 keys over 1333 ms, viewport captures at frames 1–31)
+showed the EQ actions are smooth there: quail maps source absolute ms onto the scene's 24 fps
+timeline, and Blender's default keyframe interpolation is BEZIER/AUTO_CLAMPED. In Noesis the
+remaining defect was **playback speed/timing**, not interpolation.
+
+**Measured in the live host (before the fix):** with `ahf.eqg` autoplaying, the status read
+`Animating at 30.0 FPS`, and two window captures ~2.0 s apart read `27.41 / 402` -> `94.91 / 402`
+(67.5 units / 2.0 s = 30 units/s). The 402 total is ~sum of per-clip sampled key frames, while the
+source clips sum to 24.76 s, so the run lasted ~13.4 s — about **1.85× too fast** (ahf clips were
+declared 15.2–16.3 fps). **Root cause:** `NoeKeyFramedAnim.frameRate` controls how many frames
+the host samples; preview playback runs the concatenated timeline at the **preview rate override
+(30 fps when Data Viewer → Other → `Always use anim framerate` is off)**, not the declared
+per-clip rate. Declaring `keys / duration` (EQG) or `1000/min_sleep` (WLD) shrank the sampled frame
+count without changing the seconds timeline, so playback sped up.
+
+**Fix:** every `NoeKeyFramedAnim` now declares **30.0 fps**: `eq_character._build_ani_from_eqga`
+(was first-track-count/max_time), `eq_wldbuild.build_wld_anims_multi` (was 1000/min_sleep) and
+`build_bind_pose_anim` (already 30). Key times remain the real source seconds, so the sample count
+is duration×30 and playback at 30 fps is real time. **After:** the same ahf load shows 759 total
+units; two captures 2.13 s apart read `21.65 / 759` -> `85.33 / 759` = 63.68 units / 2.13 s =
+29.9 units/s; `759/30 = 25.3 s` ≈ source 24.76 s + per-clip sampling rounding. Samples go from
+~15 to 30 per second, matching the smoothness of Blender's 24 fps timeline.
+
+**Interpolation left alone (LINEAR).** Measured on the imported ae3 actions: the max Bezier-vs-
+linear difference at subkey midpoints is tiny for body motion (walk 0.29°, nrun 0.19°, idle 0.17°,
+stun 0.17°, turn 0.03°); only small bones reach 1.5–4° in crmp/flch/gcst/jmp, and one slpr pinky
+8.2°. Bezier curvature does not explain the visible difference; the timebase/30 Hz sampling did.
+If a future clip needs easing, consider `NOEKF_INTERPOLATE_CATMULLROM`/Hermite only after a visual
+test — do not swap blindly.
+
+Validation: 34/34 offline (added: every loaded ahf anim declares 30 fps); live Noesis timing above;
+Blender MCP was driven via its localhost:9876 JSON socket (quail import, frame set, viewport shots).
+The UI click-through checks from §10 are still open.

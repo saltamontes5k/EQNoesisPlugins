@@ -1,6 +1,6 @@
 # Animation preview — hold on T-Pose and cycle clips with Fast Back / Fast Forward
 
-**Date:** 2026-12-19 · **Status:** implemented; offline validation 33/33, live host verification of paused T-Pose and a Fast Forward cycler round-trip; Tools-menu / F8 click-through still open.
+**Date:** 2026-12-19 · **Status:** implemented; offline validation 34/34, live host verification of paused T-Pose, a Fast Forward cycler round-trip and real-time 30 fps playback; Tools-menu / F8 click-through still open.
 
 ## Goal
 
@@ -46,6 +46,14 @@ stock preview has no clip selector, so this needed more than an autoplay switch.
   `noesis.setDataViewerSetting("Disable anim auto-play", "1")` during the load made the preview sit
   on the T-Pose with no Animating status (captured window identical again after 6 s). The implementation
   therefore sets **both**; this is a global, persistent Noesis preference and is documented in README.
+- **The preview plays at its 30 fps preview rate, not at the declared per-clip `frameRate`.**
+  Live ahf autoplay read `Animating at 30.0 FPS` and advanced 67.5 slider units in 2.0 s (30/s) with
+  a total of 402 units for 24.76 s of source clips → ~1.85× too fast. `NoeKeyFramedAnim.frameRate`
+  controls sampling density, so declaring `keys/duration` (EQG ~15.2–16.3/24.2–24.8 fps) or
+  `1000/min_sleep` (WLD) shrank the sampled frames to the key count. All three builders now declare
+  **30.0 fps** while keys stay in real seconds: after the fix ahf totals 759 units (≈24.76 s ×30 +
+  per-clip rounding) and two captures 2.13 s apart advanced 63.68 units = 29.9/s; 759/30 = 25.3 s ≈
+  source duration, with 30 samples/s instead of ~15.
 - **The stock transport has three buttons: slow/speed pair (ids 0x76/0x78) and play/pause (0x77).**
   `Next frame` / `Last frame` only replace the speed tooltips in native *sequence mode* (an
   `aseq` list with `numSeq > 1`). Python cannot create sequences, so our NoeKeyFramedAnim models
@@ -86,10 +94,10 @@ stock preview has no clip selector, so this needed more than an autoplay switch.
 
 ## Validation
 
-- Offline script `_audit/test_animctl.py` (ignored; 33/33 PASS) runs the real loaders and
+- Offline script `_audit/test_animctl.py` (ignored; 34/34 PASS) runs the real loaders and
   `eqLoadModel` through the `_eqtest` stubs with recorders for `setAnimPlay`,
   `setDataViewerSetting` and `openFile`. It covers: ahf.eqg initial 14-clip catalog / T-Pose[0] /
-  both autoplay controls; Fast Forward reload to
+  both autoplay controls; every clip declaring 30 fps; Fast Forward reload to
   `[CRMP_BA_1]` (with T-Pose-only secondary `akf` held at T-Pose); wrap at both ends; T-Pose
   button; fresh gmf_chr.s3d load rebuilds catalog; export guard; pending mismatch; globalhuf's
   159 clips / 14 duplicate names with index 144 selecting the right `D03B`; no-animation load.
@@ -98,6 +106,13 @@ stock preview has no clip selector, so this needed more than an autoplay switch.
   `loader returned 1, models=2`, and logs `applied catalog=14 current=0 autoplay_off=True`.
   Window-only `PrintWindow` captures before/after the persistent setting change showed auto-play
   (`3.15 / 402`, `Animating at 30.0 FPS`) vs T-Pose held with no animation status.
+- **Blender MCP comparison:** launched Blender 5.3 with its MCP add-on (port 9876), imported
+  `ae3.eqg` via the quail add-on over MCP (13 actions, scene 24 fps, `walk_ba_1_ae3` 33 keys/1.333 s)
+  and captured viewport frames 1–31. Blender maps source ms to its 24 fps scene and uses BEZIER
+  AUTO_CLAMPED curves. Its Bezier-vs-linear midpoint angle difference on ae3 is tiny for body
+  motion (0.29° walk, 0.19° nrun, 0.17° idle; only finger/forearm bones reach 4° in flch/gcst/
+  slpr, 8.2° one slpr finger), so the substantive fix was the timebase/30 Hz sampling above, not
+  changing Noesis interpolation (still LINEAR).
 - **Live cycler check (timer called `open_cycler_tool` directly, not the Tools menu):** the real
   `noewin` window opened with `Clip 1 of 14:  T-Pose (bind pose)` and all five controls; sending
   `BM_CLICK` to `Fast Forward >>` closed/reloaded/reopened it as `Clip 2 of 14:  CRMP_BA_1` (new

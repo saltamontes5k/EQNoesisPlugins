@@ -956,7 +956,11 @@ def build_wld_anims_multi(wlds, bones, axis='nonzone', target_race=''):
                     kf.setScale([NoeKeyFramedValue(t, NoeVec3(sc)) for t in kt],
                                 type=noesis.NOEKF_SCALE_VECTOR_3)
             kf_bones.append(kf)
-        anims.append(NoeKeyFramedAnim(anim_name, bones, kf_bones, fps))
+        # Same issue as the EQG path: Noesis previews at its 30 fps rate by
+        # default, so declaring the source key rate (1000/min_sleep, often 10
+        # or 15) played every WLD clip 30/rate times too fast.  Keep the keys
+        # on their real seconds clock and declare the 30 fps preview rate.
+        anims.append(NoeKeyFramedAnim(anim_name, bones, kf_bones, 30.0))
     return anims
 
 
