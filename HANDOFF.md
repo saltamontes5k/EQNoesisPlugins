@@ -309,7 +309,7 @@ remaining defect was **playback speed/timing**, not interpolation.
 **Measured in the live host (before the fix):** with `ahf.eqg` autoplaying, the status read
 `Animating at 30.0 FPS`, and two window captures ~2.0 s apart read `27.41 / 402` -> `94.91 / 402`
 (67.5 units / 2.0 s = 30 units/s). The 402 total is ~sum of per-clip sampled key frames, while the
-source clips sum to 24.76 s, so the run lasted ~13.4 s — about **1.85× too fast** (ahf clips were
+source clips sum to 25.53 s (+ T-Pose), so the run lasted ~13.4 s — about **1.9× too fast** (ahf clips were
 declared 15.2–16.3 fps). **Root cause:** `NoeKeyFramedAnim.frameRate` controls how many frames
 the host samples; preview playback runs the concatenated timeline at the **preview rate override
 (30 fps when Data Viewer → Other → `Always use anim framerate` is off)**, not the declared
@@ -321,7 +321,7 @@ count without changing the seconds timeline, so playback sped up.
 `build_bind_pose_anim` (already 30). Key times remain the real source seconds, so the sample count
 is duration×30 and playback at 30 fps is real time. **After:** the same ahf load shows 759 total
 units; two captures 2.13 s apart read `21.65 / 759` -> `85.33 / 759` = 63.68 units / 2.13 s =
-29.9 units/s; `759/30 = 25.3 s` ≈ source 24.76 s + per-clip sampling rounding. Samples go from
+29.9 units/s; `759/30 = 25.3 s` ≈ source 25.53 s + integer per-clip rounding. Samples go from
 ~15 to 30 per second, matching the smoothness of Blender's 24 fps timeline.
 
 **Interpolation left alone (LINEAR).** Measured on the imported ae3 actions: the max Bezier-vs-

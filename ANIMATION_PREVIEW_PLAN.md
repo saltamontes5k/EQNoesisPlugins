@@ -48,12 +48,12 @@ stock preview has no clip selector, so this needed more than an autoplay switch.
   therefore sets **both**; this is a global, persistent Noesis preference and is documented in README.
 - **The preview plays at its 30 fps preview rate, not at the declared per-clip `frameRate`.**
   Live ahf autoplay read `Animating at 30.0 FPS` and advanced 67.5 slider units in 2.0 s (30/s) with
-  a total of 402 units for 24.76 s of source clips → ~1.85× too fast. `NoeKeyFramedAnim.frameRate`
+  a total of 402 units for ~25.53 s of source clips (+ T-Pose) → ~1.9× too fast. `NoeKeyFramedAnim.frameRate`
   controls sampling density, so declaring `keys/duration` (EQG ~15.2–16.3/24.2–24.8 fps) or
   `1000/min_sleep` (WLD) shrank the sampled frames to the key count. All three builders now declare
-  **30.0 fps** while keys stay in real seconds: after the fix ahf totals 759 units (≈24.76 s ×30 +
-  per-clip rounding) and two captures 2.13 s apart advanced 63.68 units = 29.9/s; 759/30 = 25.3 s ≈
-  source duration, with 30 samples/s instead of ~15.
+  **30.0 fps** while keys stay in real seconds: after the fix ahf totals 759 units (≈25.53 s ×30,
+  with integer per-clip rounding) and two captures 2.13 s apart advanced 63.68 units = 29.9/s;
+  759/30 = 25.3 s ≈ source duration, with 30 samples/s instead of ~15.
 - **The stock transport has three buttons: slow/speed pair (ids 0x76/0x78) and play/pause (0x77).**
   `Next frame` / `Last frame` only replace the speed tooltips in native *sequence mode* (an
   `aseq` list with `numSeq > 1`). Python cannot create sequences, so our NoeKeyFramedAnim models
